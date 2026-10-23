@@ -3,7 +3,7 @@ from pathlib import Path
 from subprocess import CompletedProcess
 from unittest.mock import patch
 
-import bfs_config as cfg
+import bridge_client as bc
 import mac_agent as m
 
 PROFILE = Path("/home/u/.zen/abc.Default (twilight)")
@@ -12,12 +12,12 @@ PROFILE = Path("/home/u/.zen/abc.Default (twilight)")
 class ProfileTests(unittest.TestCase):
     def test_other_profile_is_not_ours(self):
         # Seen on 08/10: a disposable test Twilight hid the real bridge.
-        self.assertTrue(cfg.runs_other_profile(["zen-bin", "--no-remote", "--profile", "/tmp/lab/profA"], PROFILE))
+        self.assertTrue(bc.runs_other_profile(["zen-bin", "--no-remote", "--profile", "/tmp/lab/profA"], PROFILE))
 
     def test_our_profile_and_no_profile_are_ours(self):
-        self.assertFalse(cfg.runs_other_profile(["zen-bin", "--profile", str(PROFILE), "--marionette"], PROFILE))
-        self.assertFalse(cfg.runs_other_profile(["zen-bin"], PROFILE))
-        self.assertFalse(cfg.runs_other_profile(["zen-bin", f"--profile={PROFILE}"], PROFILE))
+        self.assertFalse(bc.runs_other_profile(["zen-bin", "--profile", str(PROFILE), "--marionette"], PROFILE))
+        self.assertFalse(bc.runs_other_profile(["zen-bin"], PROFILE))
+        self.assertFalse(bc.runs_other_profile(["zen-bin", f"--profile={PROFILE}"], PROFILE))
 
     def test_mac_skips_a_second_twilight_with_another_profile(self):
         executable = m.TWILIGHT_EXECUTABLE

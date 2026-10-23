@@ -55,7 +55,7 @@ def twilight_pid() -> int | None:
             command = (proc / "cmdline").read_bytes().split(b"\0")
             if not command or command[0].decode() != EXECUTABLE or b"-contentproc" in command:
                 continue
-            if cfg.runs_other_profile([part.decode() for part in command], profile):
+            if bridge_client.runs_other_profile([part.decode() for part in command if part], profile):
                 continue
             started = int((proc / "stat").read_text().rsplit(")", 1)[1].split()[19])
         except (OSError, UnicodeDecodeError, IndexError, ValueError):
