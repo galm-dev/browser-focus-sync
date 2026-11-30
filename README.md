@@ -342,6 +342,10 @@ Initialization is explicit, with all daemons stopped and edits paused:
    lock to protect against duplicate roles. Old binaries cannot honor the lock.
 
 Protocol messages have `protocol: 2`, `participantId`, `event` and `requestId`.
+Proto-Sirius may enroll as a fourth participant with its own baseline and queue;
+existing Polaris and workstation replicas are preserved. When `participant_id`
+is omitted, the local hostname identifies the participant. Unknown hosts remain
+rejected. Install the updated coordinator before enrolling the additional host.
 The coordinator rejects legacy mutation events in this mode. `focusctl.py -`
 accepts JSON through stdin over the existing SSH route; `status` reports enrolled
 participants and an uncertain-application block. Protocol 1 remains the default

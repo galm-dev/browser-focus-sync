@@ -603,7 +603,7 @@ class ParticipantCoordinator(Coordinator):
 
     async def exchange(self, message: dict) -> dict:
         participant = message.get("participantId")
-        if participant not in {"polaris", "workstation"} or message.get("protocol") != 2:
+        if participant not in {"polaris", "workstation", "proto-sirius"} or message.get("protocol") != 2:
             return {"ok": False, "error": "unknown participant or protocol"}
         if self.intent_file.exists():
             return {"ok": False, "error": "uncertain application: reconcile intent and baselines offline"}

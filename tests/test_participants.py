@@ -2,12 +2,29 @@
 import asyncio
 import copy
 import json
+import os
+import runpy
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import coordinator as c
+import bfs_config
+
+
+class ParticipantConfig(unittest.TestCase):
+    def test_hostname_default_and_explicit_identity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / 'config.toml'
+            with patch.dict(os.environ, {'BROWSER_FOCUS_SYNC_CONFIG': str(config)}), \
+                    patch('socket.gethostname', return_value='proto-sirius'):
+                loaded = runpy.run_path(bfs_config.__file__)
+                self.assertEqual(loaded['PARTICIPANT_ID'], 'proto-sirius')
+                loaded['validate_participant_config']()
+                config.write_text('[sync]\nparticipant_id="workstation"\n')
+                loaded = runpy.run_path(bfs_config.__file__)
+                self.assertEqual(loaded['PARTICIPANT_ID'], 'workstation')
 
 
 class Participants(unittest.IsolatedAsyncioTestCase):
@@ -60,6 +77,25 @@ class Participants(unittest.IsolatedAsyncioTestCase):
             queue = self.hub.replicas[target]['queue']
             self.assertTrue(any({'id': source} in batch['openedTabRecords'] for batch in queue))
         self.assertEqual(self.hub.apply_mac_changes.await_count, 2)
+
+    async def test_fourth_participant_keeps_existing_replicas_and_fanout(self):
+        previous = copy.deepcopy(self.hub.replicas)
+        self.assertTrue((await self.call('proto-sirius', 'participant-enroll',
+                                       tabIds=['t'], records={'f': ['folder', 'd']}))['ok'])
+        for name, state in previous.items():
+            self.assertEqual(self.hub.replicas[name], state)
+        self.assertTrue((await self.exchange('proto-sirius', 'new-host',
+                                            openedTabRecords=[{'id': 'from-proto'}]))['ok'])
+        self.assertTrue((await self.ack('proto-sirius', 'new-host'))['ok'])
+        for name in ('polaris', 'workstation'):
+            self.assertTrue(any({'id': 'from-proto'} in batch['openedTabRecords']
+                                for batch in self.hub.replicas[name]['queue']))
+        self.assertTrue((await self.exchange('polaris', 'back',
+                                            openedTabRecords=[{'id': 'from-polaris'}]))['ok'])
+        self.assertTrue(any({'id': 'from-polaris'} in batch['openedTabRecords']
+                            for batch in self.hub.replicas['proto-sirius']['queue']))
+        restarted = c.ParticipantCoordinator()
+        self.assertEqual(restarted.replicas, self.hub.replicas)
 
     async def test_hub_to_both_structure_and_closures(self):
         self.local_delta.closed = {'t'}

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import socket
 import sys
 import tomllib
 from pathlib import Path
@@ -87,13 +88,13 @@ def prepare_directories() -> None:
 
 # Explicit opt-in: legacy two-host deployments keep their existing protocol/state.
 MULTIPARTICIPANT = bool(get("sync", "multiparticipant", False))
-PARTICIPANT_ID = get("sync", "participant_id", "")
-PARTICIPANTS = ("polaris", "sirius", "workstation")
+PARTICIPANT_ID = get("sync", "participant_id", socket.gethostname())
+PARTICIPANTS = ("polaris", "sirius", "workstation", "proto-sirius")
 
 
 def validate_participant_config() -> None:
     if PARTICIPANT_ID not in PARTICIPANTS:
-        raise ValueError("sync.participant_id must be polaris, sirius or workstation")
+        raise ValueError("sync.participant_id must be one of " + ", ".join(PARTICIPANTS))
     if get("sync", "allow_native_structure_sync", False):
         raise ValueError("multiparticipant requires native Spaces Sync disabled")
 
