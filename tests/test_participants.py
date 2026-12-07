@@ -356,3 +356,132 @@ class ParticipantAgent(unittest.TestCase):
              patch.object(self.m, 'save_active_baseline', return_value=True) as save:
             self.assertTrue(self.m.participant_cycle())
             self.assertIsNone(save.call_args.kwargs['stored_fingerprint'])
+
+
+class RelayCoordinatorTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        patcher = patch.object(c, 'STATE_DIR', self.root)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.snapshot = self.root / 'snapshot.json'
+        self.snapshot.write_text(json.dumps({'tabIds': ['t'], 'records': {'f': ['folder', 'd']}}))
+        self.relay = c.RelayCoordinator()
+        self.relay.init_relay_baseline(self.snapshot)
+        for name in ('polaris', 'sirius-b'):
+            result = await self.call(name, 'participant-enroll', tabIds=['t'], records={'f': ['folder', 'd']})
+            self.assertTrue(result['ok'])
+
+    async def call(self, name, event='participant-exchange', **fields):
+        return await self.relay.participant_event(dict(protocol=2, participantId=name, event=event, **fields))
+
+    async def exchange(self, name, request, **fields):
+        return await self.call(name, requestId=request, sameBrowser=True, **fields)
+
+    async def ack(self, name, request, records=None):
+        peer = self.relay.replicas[name]
+        return await self.call(name, 'participant-ack', requestId=request,
+                               tabIds=peer['tabIds'],
+                               baselineRecords=peer['records'] if records is None else records)
+
+    async def test_init_refuses_existing_baseline_or_replicas(self):
+        with self.assertRaisesRegex(ValueError, 'existing relay baseline'):
+            self.relay.init_relay_baseline(self.snapshot)
+
+    async def test_relay_bidirectional_fanout_and_baseline_advancement(self):
+        r1 = await self.exchange('polaris', 'req-1', openedTabRecords=[{'id': 'from-mac'}])
+        self.assertTrue(r1['ok'])
+        self.assertEqual(r1['deliveries'], [])
+        # While polaris exchange is unacked, a third peer cannot enroll mid-flight.
+        blocked = await self.call('sirius', 'participant-enroll', tabIds=['t'], records={'f': ['folder', 'd']})
+        self.assertFalse(blocked['ok'])
+        new_records = {'f': ['folder', 'd'], 'from-mac': ['tab', 'd1']}
+        self.assertTrue((await self.ack('polaris', 'req-1', records=new_records))['ok'])
+        # Polaris queue is empty so relay baseline advances to the acknowledged state.
+        self.assertEqual(self.relay.read_relay_baseline(), {
+            'tabIds': ['from-mac', 't'],
+            'records': new_records,
+        })
+        # sirius-b pulls the delivery and pushes its own tab.
+        r2 = await self.exchange('sirius-b', 'req-2', openedTabRecords=[{'id': 'from-win'}])
+        self.assertTrue(r2['ok'])
+        self.assertEqual(r2['deliveries'][0]['openedTabRecords'], [{'id': 'from-mac'}])
+        merged_records = {'f': ['folder', 'd'], 'from-mac': ['tab', 'd1'], 'from-win': ['tab', 'd2']}
+        self.assertTrue((await self.ack('sirius-b', 'req-2', records=merged_records))['ok'])
+        self.assertEqual(self.relay.read_relay_baseline(), {
+            'tabIds': ['from-mac', 'from-win', 't'],
+            'records': merged_records,
+        })
+        # Restart persistence preserves both replicas and canonical baseline.
+        restarted = c.RelayCoordinator()
+        self.assertEqual(restarted.replicas, self.relay.replicas)
+        self.assertEqual(restarted.read_relay_baseline(), self.relay.read_relay_baseline())
+
+    async def test_stale_ack_with_pending_queue_does_not_regress_relay_baseline(self):
+        # polaris opens p1 (does not ACK yet); sirius-b opens w1 and ACKs.
+        self.assertTrue((await self.exchange('polaris', 'p1', openedTabRecords=[{'id': 'p1'}]))['ok'])
+        self.assertTrue((await self.exchange('sirius-b', 'w1', openedTabRecords=[{'id': 'w1'}]))['ok'])
+        after_w1 = {'f': ['folder', 'd'], 'p1': ['tab', 'dp'], 'w1': ['tab', 'dw']}
+        self.assertTrue((await self.ack('sirius-b', 'w1', records=after_w1))['ok'])
+        self.assertEqual(self.relay.read_relay_baseline()['tabIds'], ['p1', 't', 'w1'])
+        # Now polaris ACKs its older p1 exchange; polaris still has w1 in its queue,
+        # so relay baseline must NOT regress to ['p1', 't'].
+        self.assertTrue((await self.ack('polaris', 'p1', records={'f': ['folder', 'd'], 'p1': ['tab', 'dp']}))['ok'])
+        self.assertEqual(self.relay.read_relay_baseline()['tabIds'], ['p1', 't', 'w1'])
+
+    async def test_relay_conflict_later_edit_wins_and_reenroll_archives(self):
+        self.assertTrue((await self.exchange('polaris', 'p1', structureRecords=[{'id': 'f', 'value': 'mac'}]))['ok'])
+        self.assertTrue((await self.ack('polaris', 'p1', records={'f': ['folder', 'dm']}))['ok'])
+        r2 = await self.exchange('sirius-b', 'w1', structureRecords=[{'id': 'f', 'value': 'win'}])
+        self.assertEqual(r2['deliveries'][0]['structureRecords'], [])
+        self.assertEqual(self.relay.replicas['polaris']['queue'][-1]['structureRecords'], [{'id': 'f', 'value': 'win'}])
+        self.assertTrue((await self.ack('sirius-b', 'w1', records={'f': ['folder', 'dw']}))['ok'])
+        self.assertTrue((await self.call('polaris', 'participant-reenroll', tabIds=['t'], records={'f': ['folder', 'dw']}))['ok'])
+        self.assertEqual(len(list(self.root.glob('polaris-before-reenroll-*.json'))), 1)
+        self.assertEqual(self.relay.replicas['polaris']['queue'], [])
+
+
+class WindowsWslControlTests(unittest.TestCase):
+    def test_wsl_windows_path_translation(self):
+        self.assertEqual(
+            bfs_config.wsl_to_windows_path(Path('/mnt/c/Users/marucs/AppData/Local/twilight-focus-sync/windows-control-request')),
+            r'C:\Users\marucs\AppData\Local\twilight-focus-sync\windows-control-request',
+        )
+        self.assertEqual(
+            bfs_config.windows_to_wsl_path(r'C:\Users\marucs\AppData\Roaming\zen\Profiles\abc'),
+            Path('/mnt/c/Users/marucs/AppData/Roaming/zen/Profiles/abc'),
+        )
+        with self.assertRaises(ValueError):
+            bfs_config.wsl_to_windows_path(Path('/home/marucs/.local/share/twilight-focus-sync'))
+
+    def test_windows_identity_filters_contentproc_and_picks_newest(self):
+        import bridge_client
+        import subprocess
+        sample = json.dumps([
+            {'pid': 100, 'exe': r'C:\Program Files\Zen Twilight\zen.exe', 'cmd': '"C:\\Program Files\\Zen Twilight\\zen.exe" -contentproc', 'started': 3000},
+            {'pid': 101, 'exe': r'C:\Program Files\Zen Twilight\zen.exe', 'cmd': '"C:\\Program Files\\Zen Twilight\\zen.exe"', 'started': 1000},
+            {'pid': 102, 'exe': r'c:\program files\zen twilight\zen.exe', 'cmd': '"C:\\Program Files\\Zen Twilight\\zen.exe"', 'started': 2000},
+        ])
+        completed = subprocess.CompletedProcess(['powershell.exe'], 0, stdout=sample, stderr='')
+        with patch('bridge_client.subprocess.run', return_value=completed):
+            self.assertEqual(
+                bridge_client.browser_identity(r'C:\Program Files\Zen Twilight\zen.exe', system='Windows'),
+                '102:2000',
+            )
+            self.assertTrue(bridge_client.identity_is_current('102:2000', r'C:\Program Files\Zen Twilight\zen.exe', system='Windows'))
+            self.assertFalse(bridge_client.identity_is_current('100:3000', r'C:\Program Files\Zen Twilight\zen.exe', system='Windows'))
+
+    def test_windows_profile_filter(self):
+        import windows_control
+        configured = Path('/mnt/c/Users/marucs/AppData/Roaming/zen/Profiles/abc.Default (twilight)')
+        self.assertFalse(windows_control._command_runs_other_profile(r'"C:\Program Files\Zen Twilight\zen.exe"', configured))
+        self.assertFalse(windows_control._command_runs_other_profile(
+            r'"C:\Program Files\Zen Twilight\zen.exe" --profile "c:\users\marucs\appdata\roaming\zen\profiles\abc.default (twilight)"',
+            configured,
+        ))
+        self.assertTrue(windows_control._command_runs_other_profile(
+            r'"C:\Program Files\Zen Twilight\zen.exe" --profile "C:\Temp\other-profile"',
+            configured,
+        ))

@@ -88,12 +88,48 @@ def prepare_directories() -> None:
 
 # Explicit opt-in: legacy two-host deployments keep their existing protocol/state.
 MULTIPARTICIPANT = bool(get("sync", "multiparticipant", False))
+RELAY = bool(get("sync", "relay", False))
 PARTICIPANT_ID = get("sync", "participant_id", socket.gethostname())
-PARTICIPANTS = ("polaris", "sirius", "workstation", "proto-sirius")
+DEFAULT_PARTICIPANTS = ("polaris", "sirius", "workstation", "proto-sirius", "sirius-b")
+_configured_participants = get("sync", "participants", None)
+PARTICIPANTS = (
+    tuple(_configured_participants)
+    if isinstance(_configured_participants, list)
+    and _configured_participants
+    and all(isinstance(item, str) and item for item in _configured_participants)
+    else DEFAULT_PARTICIPANTS
+)
+
+
+def participant_platform() -> str:
+    """Browser platform managed by this host: 'windows' (via WSL), 'linux', or 'mac'."""
+    if get("windows", "profile"):
+        return "windows"
+    return "linux" if sys.platform == "linux" else "mac"
+
+
+def wsl_to_windows_path(value: Path | str) -> str:
+    """Translate a WSL /mnt/<drive>/... path to a Windows <DRIVE>:\\... path."""
+    parts = Path(value).expanduser().parts
+    if len(parts) < 3 or parts[0] != "/" or parts[1] != "mnt" or len(parts[2]) != 1 or not parts[2].isalpha():
+        raise ValueError(f"Path must be under /mnt/<drive> for Windows browser access: {value}")
+    drive = parts[2].upper()
+    tail = "\\".join(parts[3:])
+    return f"{drive}:\\{tail}" if tail else f"{drive}:\\"
+
+
+def windows_to_wsl_path(value: str) -> Path | None:
+    """Translate a Windows <DRIVE>:\\... path to a WSL /mnt/<drive>/... path."""
+    cleaned = value.strip().strip('"')
+    if len(cleaned) < 3 or not cleaned[0].isalpha() or cleaned[1] != ":" or cleaned[2] not in ("\\", "/"):
+        return None
+    drive = cleaned[0].lower()
+    tail = cleaned[3:].replace("\\", "/")
+    return Path(f"/mnt/{drive}") / tail
 
 
 def validate_participant_config() -> None:
-    if PARTICIPANT_ID not in PARTICIPANTS:
+    if not RELAY and PARTICIPANT_ID not in PARTICIPANTS:
         raise ValueError("sync.participant_id must be one of " + ", ".join(PARTICIPANTS))
     if get("sync", "allow_native_structure_sync", False):
         raise ValueError("multiparticipant requires native Spaces Sync disabled")

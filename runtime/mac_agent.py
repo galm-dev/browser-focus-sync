@@ -8,6 +8,7 @@ import base64
 import configparser
 import ctypes
 import hashlib
+import shlex
 import shutil
 import socket
 import subprocess
@@ -29,15 +30,21 @@ PYTHON = cfg.PYTHON
 SYNC = cfg.CODE_DIR / "sync_now.py"
 STRUCTURE_RECORDS = cfg.CODE_DIR / "structure_records.py"
 EXPORT_TAB_RECORDS = cfg.CODE_DIR / "export_tab_records.py"
-REMOTE_CTL = [
-    "ssh",
-    "-o",
-    "BatchMode=yes",
-    "-o",
-    "ConnectTimeout=10",
-    str(cfg.get("mac", "linux_host", "linux-sync")),
-    str(cfg.get("mac", "remote_ctl", "~/.local/share/browser-focus-sync/venv/bin/python ~/.local/share/browser-focus-sync/runtime/focusctl.py")),
-]
+_REMOTE_HOST = str(cfg.get("mac", "linux_host", "linux-sync"))
+_REMOTE_CMD = str(cfg.get("mac", "remote_ctl", "~/.local/share/browser-focus-sync/venv/bin/python ~/.local/share/browser-focus-sync/runtime/focusctl.py"))
+REMOTE_CTL = (
+    shlex.split(_REMOTE_CMD)
+    if _REMOTE_HOST == "local"
+    else [
+        "ssh",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=10",
+        _REMOTE_HOST,
+        _REMOTE_CMD,
+    ]
+)
 IDLE_SECONDS = 8
 IDLE_PROBE_SECONDS = 10
 RESTART_BLOCKED = BASE / "restart-blocked"
@@ -1139,7 +1146,7 @@ def participant_cycle(*, enroll: bool = False, replacing: bool = False) -> bool:
 
 def participant_initialize() -> int:
     """Explicit aligned initialization; never replace an existing baseline."""
-    hub = cfg.PARTICIPANT_ID == "sirius"
+    hub = cfg.PARTICIPANT_ID == "sirius" and not cfg.get("mac", "linux_host")
     destination = BASE / "linux-active-baseline.json" if hub else ACTIVE_BASELINE
     if sys.argv[1] == "initialize":
         if len(sys.argv) != 3:
@@ -1189,11 +1196,21 @@ def participant_main() -> int:
         if len(arguments) != 2 or arguments[0] != "initialize":
             raise ValueError("use no arguments, enroll, reenroll, snapshot, or initialize PEER_SNAPSHOT")
     cfg.prepare_directories()
-    profile_lock = cfg.lock_profile_daemon("linux" if sys.platform == "linux" else "mac")
+    platform = cfg.participant_platform()
+    profile_lock = cfg.lock_profile_daemon(platform)
     import fcntl
     daemon_lock = (BASE / "participant-daemon.lock").open("a")
     fcntl.flock(daemon_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    if sys.platform == "linux":
+    adopt_windows = None
+    if platform == "windows":
+        import windows_control
+        globals().update(ensure_control=windows_control.acquire,
+                         release_control=windows_control.release,
+                         twilight_identity=windows_control.twilight_identity,
+                         twilight_profile=windows_control.profile_path,
+                         live_tab_ids=windows_control.live_tab_ids)
+        adopt_windows = windows_control.adopt_startup_listener
+    elif platform == "linux":
         import linux_control
         # Reuse exactly the Linux bridge/lease and profile adapter.
         globals().update(ensure_control=linux_control.acquire,
@@ -1203,14 +1220,16 @@ def participant_main() -> int:
                          live_tab_ids=linux_control.live_tab_ids)
     if sys.argv[1:2] in (["snapshot"], ["initialize"]):
         return participant_initialize()
-    if cfg.PARTICIPANT_ID == "sirius":
+    if cfg.PARTICIPANT_ID == "sirius" and not cfg.get("mac", "linux_host"):
         raise ValueError("sirius runs coordinator.py only")
     if sys.argv[1:] in (["enroll"], ["reenroll"]):
         return 0 if participant_cycle(enroll=True, replacing=sys.argv[1] == "reenroll") else 1
     while True:
-        if sys.platform != "linux":
+        if platform == "mac":
             handle_reopen_request()
             adopt_startup_listener()
+        elif adopt_windows is not None:
+            adopt_windows()
         participant_cycle()
         time.sleep(IDLE_PROBE_SECONDS)
 

@@ -5,6 +5,7 @@ import asyncio
 import json
 import os
 import secrets
+import sys
 import time
 from pathlib import Path
 
@@ -603,7 +604,8 @@ class ParticipantCoordinator(Coordinator):
 
     async def exchange(self, message: dict) -> dict:
         participant = message.get("participantId")
-        if participant not in {"polaris", "workstation", "proto-sirius"} or message.get("protocol") != 2:
+        allowed = set(cfg.PARTICIPANTS) - {"sirius"}
+        if participant not in allowed or message.get("protocol") != 2:
             return {"ok": False, "error": "unknown participant or protocol"}
         if self.intent_file.exists():
             return {"ok": False, "error": "uncertain application: reconcile intent and baselines offline"}
@@ -720,6 +722,170 @@ class ParticipantCoordinator(Coordinator):
         return peer["reply"]
 
 
+class RelayCoordinator:
+    """Browser-less protocol-2 hub: durable fanout, conflict resolution, and explicit ACKs."""
+
+    def __init__(self) -> None:
+        self.lock = asyncio.Lock()
+        self.replica_file = STATE_DIR / "participants.json"
+        self.baseline_file = STATE_DIR / "relay-baseline.json"
+        self.replicas = json.loads(self.replica_file.read_text()) if self.replica_file.exists() else {}
+
+    def persist_replicas(self) -> None:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        temporary = self.replica_file.with_suffix(".tmp")
+        temporary.write_text(json.dumps(self.replicas))
+        temporary.replace(self.replica_file)
+
+    def read_relay_baseline(self) -> dict[str, object] | None:
+        try:
+            data = json.loads(self.baseline_file.read_text())
+        except (FileNotFoundError, ValueError, json.JSONDecodeError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        tab_ids = data.get("tabIds")
+        records = structure.valid_digests(data.get("records"))
+        if not isinstance(tab_ids, list) or not all(isinstance(x, str) for x in tab_ids) or records is None:
+            return None
+        return {"tabIds": sorted(tab_ids), "records": records}
+
+    def persist_relay_baseline(self, tab_ids: list[str], records: dict[str, list[str]]) -> None:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        temporary = self.baseline_file.with_suffix(".tmp")
+        temporary.write_text(json.dumps({
+            "tabIds": sorted(tab_ids),
+            "records": records,
+            "updatedAt": time.time(),
+        }))
+        temporary.replace(self.baseline_file)
+
+    def init_relay_baseline(self, snapshot_path: Path) -> None:
+        if self.baseline_file.exists() or self.replica_file.exists():
+            raise ValueError("existing relay baseline/state: explicit reconciliation required")
+        data = json.loads(snapshot_path.read_text())
+        if not isinstance(data, dict):
+            raise ValueError("snapshot must be a JSON object")
+        tab_ids = data.get("tabIds")
+        records = structure.valid_digests(data.get("records"))
+        if not isinstance(tab_ids, list) or not tab_ids or not all(isinstance(x, str) for x in tab_ids):
+            raise ValueError("snapshot requires non-empty tabIds list")
+        if records is None:
+            raise ValueError("snapshot requires valid record digests")
+        self.persist_relay_baseline(tab_ids, records)
+
+    def fanout(self, source: str, message: dict) -> None:
+        if not any(message.get(key) for key in (
+            "closedTabIds", "openedTabRecords", "structureRecords", "deletedStructureIds"
+        )):
+            return
+        for participant, peer in self.replicas.items():
+            if participant != source:
+                peer["queue"].append(message)
+
+    def save_state(self) -> None:
+        pass
+
+    async def participant_event(self, message: dict) -> dict:
+        async with self.lock:
+            return self.exchange(message)
+
+    def exchange(self, message: dict) -> dict:
+        participant = message.get("participantId")
+        if participant not in cfg.PARTICIPANTS or message.get("protocol") != 2:
+            return {"ok": False, "error": "unknown participant or protocol"}
+        if message.get("nativeSyncRequired"):
+            return {"ok": False, "error": "native sync is disabled in protocol 2"}
+        peer = self.replicas.get(participant)
+        event = message.get("event")
+        if event in {"participant-enroll", "participant-reenroll"}:
+            baseline = self.read_relay_baseline()
+            replacing = event == "participant-reenroll"
+            if (peer is not None) != replacing or baseline is None:
+                return {"ok": False, "error": "participant existence mismatch or missing hub baseline"}
+            if any(p.get("reply") and not p.get("acked") for name, p in self.replicas.items() if name != participant):
+                return {"ok": False, "error": "another participant has an unacknowledged exchange; retry"}
+            if sorted(message.get("tabIds", [])) != sorted(baseline["tabIds"]) or message.get("records") != baseline["records"]:
+                return {"ok": False, "error": "inventories and record digests must be aligned"}
+            if replacing:
+                archive = STATE_DIR / f"{participant}-before-reenroll-{time.time_ns()}.json"
+                archive.write_text(json.dumps(peer))
+            self.replicas[participant] = {
+                "queue": [], "last": None, "reply": None,
+                "tabIds": list(baseline["tabIds"]), "records": dict(baseline["records"]),
+            }
+            try:
+                self.persist_replicas()
+            except OSError:
+                if peer is None:
+                    self.replicas.pop(participant, None)
+                else:
+                    self.replicas[participant] = peer
+                raise
+            return {"ok": True}
+        if peer is None:
+            return {"ok": False, "error": "explicit enrollment required"}
+        if event == "participant-ack":
+            if peer["reply"] is None or message.get("requestId") != peer["last"]:
+                return {"ok": False, "error": "stale ACK"}
+            acknowledged = structure.valid_digests(message.get("baselineRecords"))
+            if acknowledged is None or sorted(message.get("tabIds", [])) != peer["tabIds"]:
+                return {"ok": False, "error": "ACK inventory mismatch"}
+            peer["records"] = acknowledged
+            peer["acked"] = True
+            peer["queue"] = peer["queue"][peer["reply"]["count"]:]
+            peer["reply"]["count"] = 0
+            self.persist_replicas()
+            if not peer["queue"]:
+                self.persist_relay_baseline(peer["tabIds"], acknowledged)
+            return {"ok": True}
+        request_id = message.get("requestId")
+        if event != "participant-exchange" or not isinstance(request_id, str) or not request_id:
+            return {"ok": False, "error": "invalid exchange"}
+        if request_id == peer["last"]:
+            if message != peer["request"]:
+                return {"ok": False, "error": "request ID reused with different content"}
+            return peer["reply"]
+        if peer["reply"] and not peer.get("acked"):
+            return {"ok": False, "error": "ACK required before next exchange"}
+        closed = string_list(message, "closedTabIds")
+        opened = object_list(message, "openedTabRecords")
+        records = object_list(message, "structureRecords")
+        deleted = string_list(message, "deletedStructureIds")
+        deletable = {key for key, value in peer["records"].items()
+                     if value[0] in structure.DELETABLE_KINDS}
+        if not set(closed) <= set(peer["tabIds"]) or not set(deleted) <= deletable:
+            return {"ok": False, "error": "deletion outside participant baseline"}
+        if not message.get("sameBrowser", False) and (closed or deleted):
+            return {"ok": False, "error": "identity change cannot authorize deletions"}
+        self.fanout(participant, {
+            "closedTabIds": closed, "openedTabRecords": opened,
+            "structureRecords": records, "deletedStructureIds": deleted,
+        })
+        decided = set(closed) | structure.record_ids(opened + records) | set(deleted)
+        deliveries = []
+        for queued in peer["queue"]:
+            deliveries.append({
+                "closedTabIds": [x for x in queued.get("closedTabIds", []) if x not in decided],
+                "openedTabRecords": [x for x in queued.get("openedTabRecords", []) if not structure.record_ids([x]) & decided],
+                "structureRecords": [x for x in queued.get("structureRecords", []) if not structure.record_ids([x]) & decided],
+                "deletedStructureIds": [x for x in queued.get("deletedStructureIds", []) if x not in decided],
+            })
+        ids = (set(peer["tabIds"]) - set(closed)) | structure.record_ids(opened)
+        digests = dict(peer["records"])
+        for delivery in deliveries:
+            ids = (ids - set(delivery["closedTabIds"])) | structure.record_ids(delivery["openedTabRecords"])
+        observed = structure.valid_digests(message.get("baselineRecords"))
+        if observed is not None:
+            digests = observed
+        peer.update(
+            tabIds=sorted(ids), records=digests, last=request_id, request=message, acked=False,
+            reply={"ok": True, "requestId": request_id, "deliveries": deliveries, "count": len(peer["queue"])},
+        )
+        self.persist_replicas()
+        return peer["reply"]
+
+
 async def idle_loop(coordinator: Coordinator) -> None:
     while True:
         process = await asyncio.create_subprocess_exec(
@@ -781,12 +947,20 @@ async def client_handler(
             deleted_structure_ids = []
             native_sync_required = False
             handoff_id = None
-        if isinstance(coordinator, ParticipantCoordinator):
+        if isinstance(coordinator, (ParticipantCoordinator, RelayCoordinator)):
             if not payload.startswith("{"):
                 message = {"event": event}
             if event == "status":
-                response = {"ok": True, "protocol": 2, "participants": list(coordinator.replicas),
-                            "blocked": coordinator.intent_file.exists()}
+                if isinstance(coordinator, RelayCoordinator):
+                    response = {
+                        "ok": True, "protocol": 2, "relay": True,
+                        "participants": list(coordinator.replicas),
+                        "blocked": False,
+                        "initialized": coordinator.read_relay_baseline() is not None,
+                    }
+                else:
+                    response = {"ok": True, "protocol": 2, "participants": list(coordinator.replicas),
+                                "blocked": coordinator.intent_file.exists()}
             else:
                 response = await coordinator.participant_event(message)
         else:
@@ -822,10 +996,19 @@ async def main() -> None:
     cfg.prepare_directories()
     if cfg.MULTIPARTICIPANT:
         cfg.validate_participant_config()
-        if cfg.PARTICIPANT_ID != "sirius":
+        if not cfg.RELAY and cfg.PARTICIPANT_ID != "sirius":
             raise ValueError("only sirius runs the coordinator")
-    profile_lock = cfg.lock_profile_daemon("linux")
-    coordinator = ParticipantCoordinator() if cfg.MULTIPARTICIPANT else Coordinator()
+    if cfg.RELAY and len(sys.argv) >= 2:
+        if len(sys.argv) != 3 or sys.argv[1] != "init-relay":
+            raise ValueError("use no arguments or init-relay SNAPSHOT_FILE")
+        RelayCoordinator().init_relay_baseline(Path(sys.argv[2]))
+        print(json.dumps({"ok": True, "relayBaseline": str(STATE_DIR / "relay-baseline.json")}))
+        return
+    if cfg.RELAY:
+        coordinator: Coordinator | RelayCoordinator = RelayCoordinator()
+    else:
+        profile_lock = cfg.lock_profile_daemon("linux")
+        coordinator = ParticipantCoordinator() if cfg.MULTIPARTICIPANT else Coordinator()
     import fcntl
     daemon_lock = (STATE_DIR / "coordinator-daemon.lock").open("a")
     fcntl.flock(daemon_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
