@@ -66,9 +66,14 @@ const transportData = (projected, forDigest = false) => {
   // Empty local surfaces can appear in native child order without a page
   // projection. They must not become shared ordering or deletion authority.
   if (Array.isArray(data.children)) {
-    const shared = new Set([...ZenSpacesSyncModel.projections()]
-      .filter(([, record]) => !localOnly(record, local)).map(([id]) => id));
-    data.children = data.children.filter(id => shared.has(id));
+    const projections = [...ZenSpacesSyncModel.projections()];
+    const shared = new Set(projections.filter(([, record]) => !localOnly(record, local)).map(([id]) => id));
+    // Zen names a split's tabs only through the split. Where the split stays
+    // local, its shared tabs stand in its place, as they do on other machines.
+    const localSplits = new Map(projections
+      .filter(([, record]) => record.kind === "split" && localOnly(record, local))
+      .map(([id, record]) => [id, record.data.tabs || []]));
+    data.children = data.children.flatMap(id => localSplits.get(id) || [id]).filter(id => shared.has(id));
   }
   if (projected.kind === "layout" && data.essentials) {
     data.essentials = Object.fromEntries(Object.entries(data.essentials)

@@ -56,16 +56,19 @@ class LocalOnlyInventory(unittest.TestCase):
 @unittest.skipUnless(shutil.which("node"), "node unavailable")
 class LocalOnlyProjection(unittest.TestCase):
     PREFIX = """
+// As Zen projects them: the split's tabs appear in the Space only through the split.
 const records=new Map([
- ["s",{kind:"space",data:{children:["page","file","split"]}}],
+ ["s",{kind:"space",data:{children:["split","loose","other"]}}],
  ["page",{kind:"tab",data:{tabId:"page",url:"https://page.invalid/",pinned:true}}],
  ["file",{kind:"tab",data:{tabId:"file",url:"%s",pinned:true}}],
+ ["loose",{kind:"tab",data:{tabId:"loose",url:"%s",pinned:true}}],
+ ["other",{kind:"tab",data:{tabId:"other",url:"https://other.invalid/",pinned:true}}],
  ["split",{kind:"split",data:{splitId:"split",tabs:["page","file"]}}],
  ["zen-layout",{kind:"layout",data:{spaces:["s"],essentials:{default:["page","file"],work:["file"]}}}]]);
 const model={projections:()=>records,projectRecord:id=>records.get(id)};
 const ChromeUtils={importESModule:path=>path.includes("ZenSpacesSyncModel")?{ZenSpacesSyncModel:model,recordDigest:(kind,data)=>JSON.stringify([kind,data])}:path.includes("ZenSessionManager")?{ZenSessionStore:{}}:{SessionSaver:{}}};
 const Services={wm:{getMostRecentWindow:()=>({})}};
-""" % LOCAL_URL
+""" % (LOCAL_URL, LOCAL_URL)
 
     def test_protocol_two_neither_digests_exports_nor_orders_local_only_tabs(self):
         body = """
@@ -77,11 +80,12 @@ return {digested:Object.keys(digests()).sort(),exported:exportRecord("file")!==n
             ");console.log(JSON.stringify({legacy:f(false,()=>{}),multi:f(true,()=>{})}));"
         result = run_node(code)
         self.assertEqual(result["multi"], {
-            "digested": ["page", "s", "zen-layout"], "exported": False, "split": False,
-            "children": ["page"], "essentials": {"default": ["page"]}})
+            "digested": ["other", "page", "s", "zen-layout"], "exported": False, "split": False,
+            "children": ["page", "other"], "essentials": {"default": ["page"]}})
         self.assertEqual(result["legacy"], {
-            "digested": ["file", "page", "s", "split", "zen-layout"], "exported": True, "split": True,
-            "children": ["page", "file", "split"], "essentials": {"default": ["page", "file"], "work": ["file"]}})
+            "digested": ["file", "loose", "other", "page", "s", "split", "zen-layout"], "exported": True,
+            "split": True, "children": ["split", "loose", "other"],
+            "essentials": {"default": ["page", "file"], "work": ["file"]}})
 
     def test_live_inventory_leaves_out_local_only_tabs(self):
         import sync_now
