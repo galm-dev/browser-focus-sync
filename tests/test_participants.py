@@ -442,19 +442,55 @@ class RelayCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(list(self.root.glob('polaris-before-reenroll-*.json'))), 1)
         self.assertEqual(self.relay.replicas['polaris']['queue'], [])
 
+    async def test_relay_duplicate_ack_is_idempotent_and_does_not_overwrite_baseline(self):
+        self.assertTrue((await self.exchange('polaris', 'p1', openedTabRecords=[{'id': 'p1'}]))['ok'])
+        first_records = {'f': ['folder', 'd1'], 'p1': ['tab', 'dp1']}
+        self.assertTrue((await self.ack('polaris', 'p1', records=first_records))['ok'])
+        # Duplicate ACK with drifted records must be a no-op and preserve canonical baseline.
+        drifted = {'f': ['folder', 'drifted'], 'p1': ['tab', 'drifted']}
+        self.assertTrue((await self.ack('polaris', 'p1', records=drifted))['ok'])
+        self.assertEqual(self.relay.replicas['polaris']['records'], first_records)
+        self.assertEqual(self.relay.read_relay_baseline()['records'], first_records)
+
+    async def test_relay_without_multiparticipant_is_rejected(self):
+        with patch.object(c.cfg, 'RELAY', True), \
+             patch.object(c.cfg, 'MULTIPARTICIPANT', False), \
+             patch.object(c.cfg, 'prepare_directories'):
+            with self.assertRaisesRegex(ValueError, 'multiparticipant'):
+                await c.main()
+
 
 class WindowsWslControlTests(unittest.TestCase):
     def test_wsl_windows_path_translation(self):
         self.assertEqual(
-            bfs_config.wsl_to_windows_path(Path('/mnt/c/Users/marucs/AppData/Local/twilight-focus-sync/windows-control-request')),
-            r'C:\Users\marucs\AppData\Local\twilight-focus-sync\windows-control-request',
+            bfs_config.wsl_to_windows_path(Path('/mnt/c/Users/user/AppData/Local/twilight-focus-sync/windows-control-request')),
+            r'C:\Users\user\AppData\Local\twilight-focus-sync\windows-control-request',
         )
         self.assertEqual(
-            bfs_config.windows_to_wsl_path(r'C:\Users\marucs\AppData\Roaming\zen\Profiles\abc'),
-            Path('/mnt/c/Users/marucs/AppData/Roaming/zen/Profiles/abc'),
+            bfs_config.windows_to_wsl_path(r'C:\Users\user\AppData\Roaming\zen\Profiles\abc'),
+            Path('/mnt/c/Users/user/AppData/Roaming/zen/Profiles/abc'),
         )
         with self.assertRaises(ValueError):
-            bfs_config.wsl_to_windows_path(Path('/home/marucs/.local/share/twilight-focus-sync'))
+            bfs_config.wsl_to_windows_path(Path('/home/user/.local/share/twilight-focus-sync'))
+
+    def test_prepare_directories_rejects_non_private_directory_after_chmod(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / 'data'
+            state = Path(tmp) / 'state'
+            fake_stat = os.stat_result((0o40777, 0, 0, 1, os.getuid(), os.getgid(), 0, 0, 0, 0))
+            with patch.object(bfs_config, 'DATA_DIR', data), \
+                 patch.object(bfs_config, 'STATE_DIR', state), \
+                 patch.object(Path, 'stat', return_value=fake_stat):
+                with self.assertRaisesRegex(ValueError, 'not private after chmod 0700'):
+                    bfs_config.prepare_directories()
+
+    def test_install_bridge_returns_false_on_non_windows_path(self):
+        import windows_control
+        with patch.object(windows_control, 'twilight_identity', return_value='10:20'), \
+             patch.object(windows_control, 'marionette_ready', return_value=True), \
+             patch.object(windows_control, 'CONTROL_REQUEST', Path('/home/user/req')), \
+             patch.object(windows_control, 'BRIDGE_STATUS', Path('/home/user/status')):
+            self.assertFalse(windows_control.install_bridge())
 
     def test_windows_identity_filters_contentproc_and_picks_newest(self):
         import bridge_client
@@ -475,10 +511,10 @@ class WindowsWslControlTests(unittest.TestCase):
 
     def test_windows_profile_filter(self):
         import windows_control
-        configured = Path('/mnt/c/Users/marucs/AppData/Roaming/zen/Profiles/abc.Default (twilight)')
+        configured = Path('/mnt/c/Users/user/AppData/Roaming/zen/Profiles/abc.Default (twilight)')
         self.assertFalse(windows_control._command_runs_other_profile(r'"C:\Program Files\Zen Twilight\zen.exe"', configured))
         self.assertFalse(windows_control._command_runs_other_profile(
-            r'"C:\Program Files\Zen Twilight\zen.exe" --profile "c:\users\marucs\appdata\roaming\zen\profiles\abc.default (twilight)"',
+            r'"C:\Program Files\Zen Twilight\zen.exe" --profile "c:\users\user\appdata\roaming\zen\profiles\abc.default (twilight)"',
             configured,
         ))
         self.assertTrue(windows_control._command_runs_other_profile(

@@ -84,6 +84,12 @@ def prepare_directories() -> None:
             raise ValueError(f"Refusing symlinked state directory: {directory}")
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         directory.chmod(0o700)
+        metadata = directory.stat()
+        if metadata.st_uid != os.getuid() or metadata.st_mode & 0o077:
+            raise ValueError(
+                f"State directory is not private after chmod 0700: {directory} "
+                "(on WSL2 /mnt/<drive>, set [automount] options=\"metadata\" in /etc/wsl.conf)"
+            )
 
 
 # Explicit opt-in: legacy two-host deployments keep their existing protocol/state.

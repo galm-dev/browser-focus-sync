@@ -1197,6 +1197,9 @@ def participant_main() -> int:
             raise ValueError("use no arguments, enroll, reenroll, snapshot, or initialize PEER_SNAPSHOT")
     cfg.prepare_directories()
     platform = cfg.participant_platform()
+    if platform == "windows":
+        cfg.wsl_to_windows_path(BASE)
+        cfg.wsl_to_windows_path(cfg.profile("windows"))
     profile_lock = cfg.lock_profile_daemon(platform)
     import fcntl
     daemon_lock = (BASE / "participant-daemon.lock").open("a")

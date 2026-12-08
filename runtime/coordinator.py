@@ -828,6 +828,8 @@ class RelayCoordinator:
         if event == "participant-ack":
             if peer["reply"] is None or message.get("requestId") != peer["last"]:
                 return {"ok": False, "error": "stale ACK"}
+            if peer.get("acked"):
+                return {"ok": True}
             acknowledged = structure.valid_digests(message.get("baselineRecords"))
             if acknowledged is None or sorted(message.get("tabIds", [])) != peer["tabIds"]:
                 return {"ok": False, "error": "ACK inventory mismatch"}
@@ -994,6 +996,8 @@ async def start_server(coordinator: Coordinator, path: Path) -> asyncio.Abstract
 
 async def main() -> None:
     cfg.prepare_directories()
+    if cfg.RELAY and not cfg.MULTIPARTICIPANT:
+        raise ValueError("sync.relay requires sync.multiparticipant = true")
     if cfg.MULTIPARTICIPANT:
         cfg.validate_participant_config()
         if not cfg.RELAY and cfg.PARTICIPANT_ID != "sirius":

@@ -149,8 +149,12 @@ def install_bridge(port: int = 2828) -> bool:
     identity = twilight_identity()
     if identity is None or not marionette_ready():
         return False
-    win_request = cfg.wsl_to_windows_path(CONTROL_REQUEST)
-    win_status = cfg.wsl_to_windows_path(BRIDGE_STATUS)
+    try:
+        win_request = cfg.wsl_to_windows_path(CONTROL_REQUEST)
+        win_status = cfg.wsl_to_windows_path(BRIDGE_STATUS)
+    except ValueError as error:
+        print(f"Invalid Windows bridge path: {error}", flush=True)
+        return False
     client = Marionette(host="127.0.0.1", port=port, socket_timeout=30)
     try:
         bridge_client.start_chrome_session(client)
