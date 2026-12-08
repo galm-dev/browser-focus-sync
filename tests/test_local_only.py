@@ -57,9 +57,11 @@ class LocalOnlyInventory(unittest.TestCase):
 class LocalOnlyProjection(unittest.TestCase):
     PREFIX = """
 const records=new Map([
- ["s",{kind:"space",data:{children:["page","file"]}}],
- ["page",{kind:"tab",data:{url:"https://page.invalid/",pinned:true}}],
- ["file",{kind:"tab",data:{url:"%s",pinned:true}}]]);
+ ["s",{kind:"space",data:{children:["page","file","split"]}}],
+ ["page",{kind:"tab",data:{tabId:"page",url:"https://page.invalid/",pinned:true}}],
+ ["file",{kind:"tab",data:{tabId:"file",url:"%s",pinned:true}}],
+ ["split",{kind:"split",data:{splitId:"split",tabs:["page","file"]}}],
+ ["zen-layout",{kind:"layout",data:{spaces:["s"],essentials:{default:["page","file"],work:["file"]}}}]]);
 const model={projections:()=>records,projectRecord:id=>records.get(id)};
 const ChromeUtils={importESModule:path=>path.includes("ZenSpacesSyncModel")?{ZenSpacesSyncModel:model,recordDigest:(kind,data)=>JSON.stringify([kind,data])}:path.includes("ZenSessionManager")?{ZenSessionStore:{}}:{SessionSaver:{}}};
 const Services={wm:{getMostRecentWindow:()=>({})}};
@@ -68,31 +70,46 @@ const Services={wm:{getMostRecentWindow:()=>({})}};
     def test_protocol_two_neither_digests_exports_nor_orders_local_only_tabs(self):
         body = """
 return {digested:Object.keys(digests()).sort(),exported:exportRecord("file")!==null,
-        children:exportRecord("s").cleartext.data.children};
+        split:exportRecord("split")!==null,children:exportRecord("s").cleartext.data.children,
+        essentials:exportRecord("zen-layout").cleartext.data.essentials};
 """
         code = self.PREFIX + "const f=new Function(" + json.dumps(sr.PRELUDE + body) + \
             ");console.log(JSON.stringify({legacy:f(false,()=>{}),multi:f(true,()=>{})}));"
         result = run_node(code)
-        self.assertEqual(result["multi"], {"digested": ["page", "s"], "exported": False, "children": ["page"]})
-        self.assertEqual(result["legacy"], {"digested": ["file", "page", "s"], "exported": True,
-                                            "children": ["page", "file"]})
+        self.assertEqual(result["multi"], {
+            "digested": ["page", "s", "zen-layout"], "exported": False, "split": False,
+            "children": ["page"], "essentials": {"default": ["page"]}})
+        self.assertEqual(result["legacy"], {
+            "digested": ["file", "page", "s", "split", "zen-layout"], "exported": True, "split": True,
+            "children": ["page", "file", "split"], "essentials": {"default": ["page", "file"], "work": ["file"]}})
+
+    def test_live_inventory_leaves_out_local_only_tabs(self):
+        import sync_now
+        self.assertIn("sharedTabIds(ZenSpacesSyncModel.projections())", Path(sync_now.__file__).read_text())
+        code = s.LOCAL_ONLY_JS + """
+const projections=new Map([["page",{kind:"tab",data:{url:"https://page.invalid/"}}],
+ ["file",{kind:"tab",data:{url:"%s"}}],["folder",{kind:"folder",data:{}}]]);
+console.log(JSON.stringify(sharedTabIds(projections)));
+""" % LOCAL_URL
+        self.assertEqual(run_node(code), ["page"])
 
 
 @unittest.skipUnless(shutil.which("node"), "node unavailable")
 class LocalOnlyClosure(unittest.TestCase):
     """A closure decided elsewhere leaves this machine's local-only tab open."""
 
-    def apply(self, multiparticipant: bool) -> dict:
+    def apply(self, multiparticipant: bool, payload: dict | None = None) -> dict:
         prefix = """
 const records=new Map([
- ["page",{kind:"tab",data:{url:"https://page.invalid/"}}],
- ["file",{kind:"tab",data:{url:"%s"}}]]);
+ ["page",{kind:"tab",data:{tabId:"page",url:"https://page.invalid/"}}],
+ ["file",{kind:"tab",data:{tabId:"file",url:"%s"}}]]);
 const present=new Set(records.keys());
 const batches=[];
 const model={projections:()=>new Map([...records].filter(([id])=>present.has(id))),
   projectRecord:id=>present.has(id)?records.get(id):null,invalidate:()=>{}};
 const applier={applyBatch:async batch=>{batches.push(batch);
-  for(const r of batch){if(r.deleted)present.delete(r.id);}return [];}};
+  for(const r of batch){if(r.deleted)present.delete(r.id);else{present.add(r.id);records.set(r.id,{kind:"tab",data:r.cleartext.data});}}
+  return [];}};
 const store={getSidebarData:()=>({tabs:[...present].map(id=>({zenSyncId:id}))})};
 const win={gZenWorkspaces:{promiseInitialized:Promise.resolve(),getWorkspaces:()=>[]},
   gBrowser:{tabs:[]},setTimeout:(f,ms)=>setTimeout(f,ms),
@@ -103,24 +120,50 @@ const ChromeUtils={importESModule:path=>path.includes("ZenSpacesSyncModel")?{Zen
 const Services={prefs:{getBoolPref:()=>false},wm:{getMostRecentWindow:()=>win}};
 """ % LOCAL_URL
         body = """
-new Function(%s)({closingTabIds:["page","file"]},%s,report=>{
-  console.log(JSON.stringify({report:{ok:report.ok,keptLocal:report.keptLocal,remaining:report.remaining},
-    tombstones:batches[0].filter(r=>r.deleted).map(r=>r.id),open:[...present]}));
+new Function(%s)(%s,%s,report=>{
+  console.log(JSON.stringify({report:{ok:report.ok,keptLocal:report.keptLocal,remaining:report.remaining,
+    missing:report.missing},tombstones:batches[0].filter(r=>r.deleted).map(r=>r.id),
+    applied:batches[0].filter(r=>!r.deleted).map(r=>r.id),open:[...present].sort(),
+    fileUrl:records.get("file").data.url}));
 });
-""" % (json.dumps(sr.APPLY), "true" if multiparticipant else "false")
+""" % (json.dumps(sr.APPLY), json.dumps(payload or {"closingTabIds": ["page", "file"]}),
+       "true" if multiparticipant else "false")
         return run_node(prefix + body)
 
     def test_protocol_two_keeps_the_local_only_tab_and_closes_the_shared_one(self):
         result = self.apply(True)
         self.assertEqual(result["tombstones"], ["page"])
         self.assertEqual(result["open"], ["file"])
-        self.assertEqual(result["report"], {"ok": True, "keptLocal": ["file"], "remaining": []})
+        self.assertEqual(result["report"], {"ok": True, "keptLocal": ["file"], "remaining": [], "missing": []})
 
     def test_legacy_closes_both(self):
         result = self.apply(False)
         self.assertEqual(result["tombstones"], ["page", "file"])
         self.assertEqual(result["open"], [])
-        self.assertEqual(result["report"], {"ok": True, "keptLocal": [], "remaining": []})
+        self.assertEqual(result["report"], {"ok": True, "keptLocal": [], "remaining": [], "missing": []})
+
+    @staticmethod
+    def tab(tab_id: str, url: str, op: str | None = None) -> dict:
+        record = {"id": tab_id, "cleartext": {"id": tab_id, "kind": "tab", "data": {"tabId": tab_id, "url": url}}}
+        return dict(record, op=op) if op else record
+
+    def test_protocol_two_neither_replaces_a_local_only_tab_nor_creates_one(self):
+        # A stranded copy navigated elsewhere, an older peer's file:// tab, and an ordinary new page.
+        payload = {"tabRecords": [self.tab("file", "https://elsewhere.invalid/"), self.tab("new-file", LOCAL_URL),
+                                  self.tab("new-page", "https://new.invalid/")],
+                   "records": [self.tab("file", "https://elsewhere.invalid/", "update")]}
+        result = self.apply(True, payload)
+        self.assertEqual(result["applied"], ["new-page"])
+        self.assertEqual(result["fileUrl"], LOCAL_URL)
+        self.assertEqual(result["open"], ["file", "new-page", "page"])
+        self.assertEqual(result["report"], {"ok": True, "keptLocal": ["file", "new-file", "file"],
+                                            "remaining": [], "missing": []})
+
+    def test_legacy_applies_incoming_records_as_before(self):
+        payload = {"tabRecords": [self.tab("new-file", LOCAL_URL)], "records": [self.tab("file", "https://x.invalid/", "update")]}
+        result = self.apply(False, payload)
+        self.assertEqual(result["applied"], ["new-file", "file"])
+        self.assertEqual(result["report"]["keptLocal"], [])
 
 
 if __name__ == "__main__":

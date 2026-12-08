@@ -36,10 +36,13 @@ TAB_FIELDS = ("zenSyncId", "zenWorkspace", "groupId", "pinned", "zenEssential",
 # something only that machine has: a local file, a page of an extension under
 # this profile's own UUID, an in-memory blob.
 LOCAL_ONLY_SCHEMES = ("file:", "moz-extension:", "blob:")
-# The same rule for the browser-side scripts.
+# The same rule for the browser-side scripts, and the protocol-2 tab inventory
+# built from Zen's projections with it.
 LOCAL_ONLY_JS = (
     f"const localOnlyUrl = url => typeof url === 'string' && "
     f"{json.dumps(LOCAL_ONLY_SCHEMES)}.some(scheme => url.toLowerCase().startsWith(scheme));\n"
+    "const sharedTabIds = projections => [...projections]\n"
+    "  .filter(([, record]) => record.kind === 'tab' && !localOnlyUrl(record.data.url)).map(([id]) => id);\n"
 )
 
 

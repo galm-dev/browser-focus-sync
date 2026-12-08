@@ -106,9 +106,7 @@ def main() -> int:
                   ok: true,
                   ...counts(),
                   tabIds: multiparticipant
-                    ? [...ZenSpacesSyncModel.projections()]
-                        .filter(([, record]) => record.kind === "tab" && !localOnlyUrl(record.data.url))
-                        .map(([id]) => id)
+                    ? sharedTabIds(ZenSpacesSyncModel.projections())
                     : (sidebar.tabs || []).map(tab => tab.zenSyncId).filter(Boolean),
                   tombstoneIds: Object.keys(changes).filter(
                     id => !ZenSpacesSyncModel.projectRecord(id)
