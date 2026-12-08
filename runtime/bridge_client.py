@@ -45,6 +45,7 @@ STATUS_MAX_AGE_MS = 180_000  # the bridge rewrites its status at least every 60 
 DEFAULT_EXECUTABLES = {
     "mac": "/Applications/Twilight.app/Contents/MacOS/zen",
     "linux": "",
+    "windows": "",
 }
 
 
@@ -119,7 +120,64 @@ def load_settings(path: Optional[Path] = None) -> Dict[str, Any]:
 
 
 def platform_prefix(system: Optional[str] = None) -> str:
-    return "mac" if (system or platform.system()) == "Darwin" else "linux"
+    resolved = system or platform.system()
+    if resolved == "Darwin":
+        return "mac"
+    if resolved == "Windows":
+        return "windows"
+    return "linux"
+
+
+def _normalize_windows_path(value: str) -> str:
+    return value.strip().strip('"').replace("/", "\\").lower()
+
+
+def _windows_processes(executable_path: str) -> List[Dict[str, Any]]:
+    image = executable_path.replace("/", "\\").rsplit("\\", 1)[-1]
+    if not image or not re.fullmatch(r"[A-Za-z0-9._ -]+", image):
+        return []
+    script = (
+        f"$p = @(Get-CimInstance Win32_Process -Filter \"Name='{image}'\" | ForEach-Object {{"
+        " @{ pid = [int]$_.ProcessId; exe = [string]$_.ExecutablePath; cmd = [string]$_.CommandLine;"
+        " started = if ($_.CreationDate) { ([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds() } else { 0 } }"
+        " }); ConvertTo-Json -InputObject $p -Compress"
+    )
+    try:
+        result = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    if result.returncode != 0 or not result.stdout.strip():
+        return []
+    try:
+        parsed = json.loads(result.stdout)
+    except ValueError:
+        return []
+    if isinstance(parsed, dict):
+        parsed = [parsed]
+    if not isinstance(parsed, list):
+        return []
+    expected = _normalize_windows_path(executable_path)
+    return [
+        item for item in parsed
+        if isinstance(item, dict)
+        and _normalize_windows_path(str(item.get("exe", ""))) == expected
+        and "-contentproc" not in str(item.get("cmd", ""))
+    ]
+
+
+def _windows_identity(executable_path: str) -> Optional[str]:
+    newest = None
+    for proc in _windows_processes(executable_path):
+        pid = proc.get("pid")
+        started = proc.get("started")
+        if not isinstance(pid, int) or not isinstance(started, int) or started <= 0:
+            continue
+        if newest is None or started > newest[0]:
+            newest = (started, pid)
+    return f"{newest[1]}:{newest[0]}" if newest else None
 
 
 def data_dir(settings: Optional[Dict[str, Any]] = None) -> Path:
@@ -193,8 +251,11 @@ def browser_identity(executable_path: str, system: Optional[str] = None) -> Opti
     """``pid:start`` of the running browser, in the format the bridge records."""
     if not executable_path:
         return None
-    if (system or platform.system()) == "Darwin":
+    resolved = system or platform.system()
+    if resolved == "Darwin":
         return _mac_identity(executable_path)
+    if resolved == "Windows":
+        return _windows_identity(executable_path)
     return _linux_identity(executable_path)
 
 
@@ -203,7 +264,8 @@ def identity_is_current(identity: str, executable_path: str, system: Optional[st
     pid, separator, started = identity.partition(":")
     if not separator or not pid.isdecimal() or not started or not executable_path:
         return False
-    if (system or platform.system()) == "Darwin":
+    resolved = system or platform.system()
+    if resolved == "Darwin":
         try:
             result = subprocess.run(["/bin/ps", "-p", pid, "-o", "lstart=", "-o", "command="],
                                     capture_output=True, text=True, timeout=5, check=False)
@@ -213,6 +275,11 @@ def identity_is_current(identity: str, executable_path: str, system: Optional[st
         if result.returncode or not line.startswith(started + " "):
             return False
         return line[len(started):].strip().split()[0] == executable_path
+    if resolved == "Windows":
+        for proc in _windows_processes(executable_path):
+            if str(proc.get("pid")) == pid and str(proc.get("started")) == started:
+                return True
+        return False
     try:
         command = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")[0].decode()
         stat = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
@@ -278,7 +345,14 @@ def write_request(paths: Paths, value: str) -> int:
         with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
             stream.write(value)
         os.chmod(temporary, 0o600)
-        os.replace(temporary, paths.request)
+        for attempt in range(5):
+            try:
+                os.replace(temporary, paths.request)
+                break
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.05)
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
