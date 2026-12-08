@@ -32,6 +32,21 @@ TAB_FIELDS = ("zenSyncId", "zenWorkspace", "groupId", "pinned", "zenEssential",
               "_zenPinnedInitialState", "zenHasStaticIcon", "image")
 
 
+# Protocol 2 keeps a tab on the machine where it was opened when its URL names
+# something only that machine has: a local file, a page of an extension under
+# this profile's own UUID, an in-memory blob.
+LOCAL_ONLY_SCHEMES = ("file:", "moz-extension:", "blob:")
+# The same rule for the browser-side scripts.
+LOCAL_ONLY_JS = (
+    f"const localOnlyUrl = url => typeof url === 'string' && "
+    f"{json.dumps(LOCAL_ONLY_SCHEMES)}.some(scheme => url.toLowerCase().startsWith(scheme));\n"
+)
+
+
+def local_only_url(url: str) -> bool:
+    return url.lower().startswith(LOCAL_ONLY_SCHEMES)
+
+
 def read_session(profile: Path) -> dict:
     payload = (profile / "zen-sessions.jsonlz4").read_bytes()
     return json.loads(lz4.block.decompress(payload[8:]))
@@ -39,7 +54,7 @@ def read_session(profile: Path) -> dict:
 
 
 def shared_tab_ids(session: dict) -> set[str]:
-    """Match Zen's projected page identities, excluding local empty surfaces."""
+    """Match Zen's projected page identities, excluding local empty surfaces and local-only URLs."""
     result = set()
     for tab in session.get("tabs", []):
         if (not tab.get("zenSyncId") or tab.get("zenIsEmpty")
@@ -49,7 +64,7 @@ def shared_tab_ids(session: dict) -> set[str]:
         url = (initial.get("entry") or {}).get("url")
         if not url or url == "about:blank":
             url = current_url(tab)
-        if url and url != "about:blank":
+        if url and url != "about:blank" and not local_only_url(url):
             result.add(tab["zenSyncId"])
     return result
 
@@ -190,7 +205,7 @@ def summary(report: dict[str, object]) -> str:
     if not report.get("ok") and report.get("error"):
         return f"ok=False error={report['error']!r}"
     parts = [f"ok={bool(report.get('ok'))}", f"requested={report.get('requested', 0)}"]
-    for key in ("failed", "missing", "remaining", "skipped", "deleted", "kept"):
+    for key in ("failed", "missing", "remaining", "skipped", "deleted", "kept", "keptLocal"):
         value = report.get(key) or []
         if value:
             parts.append(f"{key}={','.join(map(str, value))}")

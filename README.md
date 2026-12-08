@@ -503,6 +503,15 @@ as shared pages would create false closures and block enrollment. Legacy
 protocol-1 inventories and its blank-tab exporter keep their previous behavior.
 Initial alignment compares projected IDs and digests, never these local UI IDs.
 
+Protocol 2 also keeps on its own machine a tab whose URL only that machine can
+open (`file:`, `moz-extension:`, `blob:`): it is not in the inventory, not sent,
+and not named in a Space's or folder's children. A copy that travelled before
+this rule stays where it is. Its first exchange reports it as a closure for the
+inventory, and a receiver never closes a local-only tab for a closure decided
+elsewhere (`keptLocal` in the apply report). Update every participant before the
+first exchange: a participant still running the previous code would close its
+copy, including the original on the machine that opened it.
+
 Quiet protocol-2 polls compare stored fingerprints and IDs and exchange empty
 ACKs without creating a browser-control session. Empty batches are not fanned
 out. Incoming mutations or a changed local snapshot still use the same lease and

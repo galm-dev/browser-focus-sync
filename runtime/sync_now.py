@@ -9,6 +9,7 @@ import bridge_client
 from pathlib import Path
 
 import bfs_config as cfg
+import structure
 
 from marionette_driver.errors import MarionetteException
 from marionette_driver.marionette import Marionette
@@ -43,7 +44,7 @@ def main() -> int:
         bridge_client.start_chrome_session(client)
         client.timeout.script = 90
         result = client.execute_async_script(
-            """
+            structure.LOCAL_ONLY_JS + """
               const done = arguments[arguments.length - 1];
               const [reason, onlyIfSpacesPending, inspect, maxTombstones, allowedTombstones, multiparticipant] = arguments;
               const accountConfigPrefs = [
@@ -106,7 +107,8 @@ def main() -> int:
                   ...counts(),
                   tabIds: multiparticipant
                     ? [...ZenSpacesSyncModel.projections()]
-                        .filter(([, record]) => record.kind === "tab").map(([id]) => id)
+                        .filter(([, record]) => record.kind === "tab" && !localOnlyUrl(record.data.url))
+                        .map(([id]) => id)
                     : (sidebar.tabs || []).map(tab => tab.zenSyncId).filter(Boolean),
                   tombstoneIds: Object.keys(changes).filter(
                     id => !ZenSpacesSyncModel.projectRecord(id)

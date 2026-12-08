@@ -15,6 +15,7 @@ import sys
 
 import bridge_client
 import bfs_config as cfg
+import structure
 from pathlib import Path
 
 from marionette_driver.errors import MarionetteException
@@ -22,7 +23,7 @@ from marionette_driver.marionette import Marionette
 
 MAX_RECORDS = 5000
 
-PRELUDE = """
+PRELUDE = structure.LOCAL_ONLY_JS + """
 const done = arguments[arguments.length - 1];
 const multiparticipant = arguments[arguments.length - 2] === true;
 const { ZenSpacesSyncModel, recordDigest } = ChromeUtils.importESModule(
@@ -48,13 +49,18 @@ const collect = async () => {
   await SessionSaver.run();
   ZenSpacesSyncModel.invalidate();
 };
+// Protocol 2 tabs that only this machine can show stay here: they are neither
+// sent nor named in another record's children.
+const localOnly = projected =>
+  multiparticipant && projected.kind === "tab" && localOnlyUrl(projected.data.url);
 const transportData = (projected, forDigest = false) => {
   const data = { ...projected.data };
   if (!multiparticipant) return data;
   // Empty local surfaces can appear in native child order without a page
   // projection. They must not become shared ordering or deletion authority.
   if (Array.isArray(data.children)) {
-    const shared = new Set([...ZenSpacesSyncModel.projections()].map(([id]) => id));
+    const shared = new Set([...ZenSpacesSyncModel.projections()]
+      .filter(([, record]) => !localOnly(record)).map(([id]) => id));
     data.children = data.children.filter(id => shared.has(id));
   }
   // A loaded page keeps its own fetched favicon in the native applier.
@@ -68,6 +74,7 @@ const transportData = (projected, forDigest = false) => {
 const digests = () => {
   const result = {};
   for (const [id, projected] of ZenSpacesSyncModel.projections()) {
+    if (localOnly(projected)) continue;
     result[id] = [projected.kind, recordDigest(projected.kind, transportData(projected, true))];
   }
   return result;
@@ -83,7 +90,7 @@ const presentIds = () => {
 };
 const exportRecord = id => {
   const projected = ZenSpacesSyncModel.projectRecord(id);
-  if (!projected) return null;
+  if (!projected || localOnly(projected)) return null;
   const data = transportData(projected);
   if (typeof data.icon === "string" && data.icon.startsWith("data:") && data.icon.length > 100000) {
     data.icon = null;
@@ -143,6 +150,13 @@ const survivors = (kind, id) => win.gBrowser.tabs.filter(tab =>
 (async () => {
   await win.gZenWorkspaces.promiseInitialized;
   await collect();
+  // A closure decided on another machine never closes a tab that is local-only
+  // here: copies made before the rule are no longer the same shared tab.
+  const keptLocal = [...closing].filter(id => {
+    const projected = ZenSpacesSyncModel.projectRecord(id);
+    return !!projected && localOnly(projected);
+  });
+  for (const id of keptLocal) closing.delete(id);
   const before = digests();
   // An update for something this side no longer has is not a creation:
   // resurrecting it would undo a deletion made here.
@@ -235,6 +249,7 @@ const survivors = (kind, id) => win.gBrowser.tabs.filter(tab =>
     skipped,
     deleted,
     kept,
+    keptLocal,
     before,
     records: digests(),
     presentIds: [...present],
