@@ -1,7 +1,9 @@
 import importlib.util
 import json
 import plistlib
+import shutil
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -21,6 +23,13 @@ class SetupTests(unittest.TestCase):
         own={"tabIds":["a"],"spaceIds":["s"],"folderIds":[]}
         with self.assertRaisesRegex(ValueError,"Sessions differ"):
             manage.require_alignment(own,{**own,"tabIds":["a","extra"]})
+
+    def test_a_service_variable_keeps_its_dollar_and_a_command_path_does_not_expand_one(self):
+        home=Path('/home/user')
+        _,content=manage.service_files('linux',home/'da$ta',home/'sync.toml',home,environment={'EXTRA':'a$b%c'})
+        text=content.decode()
+        self.assertIn('Environment="EXTRA=a$b%%c"',text)
+        self.assertIn('"/home/user/da$$ta/venv/bin/python"',text)
 
     def test_mac_plist_uses_chosen_paths(self):
         home=Path('/Users/example user')
@@ -124,7 +133,7 @@ class UpdateTests(unittest.TestCase):
                      patch.object(cfg,'PARTICIPANTS',('host-a','host-b')),patch.object(cfg,'_configured_participants',['host-a','host-b']),
                      patch.object(cfg,'DATA_DIR',self.root/'data'),patch.object(cfg,'STATE_DIR',self.root/'state'),
                      patch.object(manage.Path,'home',return_value=self.root/'home'),
-                     patch.object(manage,'service_state',side_effect=lambda kind,target:dict(self.state)),
+                     patch.object(manage,'service_state',side_effect=lambda kind,target:{'startsWithSession':False,**self.state}),
                      patch.object(manage.subprocess,'run',side_effect=self.fake_run)):
             item.start();self.addCleanup(item.stop)
         self.commands=[]
@@ -132,7 +141,8 @@ class UpdateTests(unittest.TestCase):
     def fake_run(self,command,**options):
         self.commands.append(command)
         if command[1:3]==['-m','venv']:
-            python=Path(command[3])/'bin/python';python.parent.mkdir(parents=True);python.write_text('')
+            scripts=Path(command[3])/'bin';scripts.mkdir(parents=True,exist_ok=True)
+            (scripts/'python').write_text('');(scripts/'pip').write_text('')
         return manage.subprocess.CompletedProcess(command,0)
 
     def update(self):
@@ -199,18 +209,74 @@ class UpdateTests(unittest.TestCase):
         self.state={'state':'active','result':'success','exitStatus':0}
         (self.root/'state').mkdir(exist_ok=True)
         record=self.root/'state/daemon.json'
-        record.write_text(json.dumps({'pid':manage.os.getpid(),'runtimeDigest':cfg.runtime_digest(self.root/'data/runtime')}))
+        record.write_text(json.dumps({'pid':manage.os.getpid(),'codeDir':str((self.root/'data/runtime').resolve())}))
         self.assertEqual(self.problems(),[])
-        record.write_text(json.dumps({'pid':manage.os.getpid(),'runtimeDigest':'older'}))
+        record.write_text(json.dumps({'pid':manage.os.getpid(),'codeDir':str(self.root/'data/runtimes/older')}))
         self.assertEqual(self.problems(),['restart-needed'])
+        # A daemon that left no record may be one started before the update: it is not passed as current.
         record.unlink()
-        self.assertIsNone(manage.health(cfg,'linux')['daemon']['runsInstalledRuntime'])
+        report=manage.health(cfg,'linux')
+        self.assertIsNone(report['daemon']['runsInstalledRuntime'])
+        self.assertEqual([problem['kind'] for problem in report['problems']],['restart-needed'])
+        self.assertIn('left no record',report['problems'][0]['detail'])
+
+    def test_doctor_says_when_a_service_set_to_start_is_down(self):
+        self.update()
+        self.state={'state':'inactive','result':'success','exitStatus':0,'startsWithSession':False}
+        self.assertEqual(self.problems(),[])
+        self.state['startsWithSession']=True
+        self.assertEqual(self.problems(),['service-stopped'])
+
+    def test_update_refuses_a_runtime_folder_from_before_versions_while_its_daemon_runs(self):
+        plain=self.root/'data/runtime';plain.mkdir(parents=True)
+        (plain/'coordinator.py').write_text('before versions')
+        self.state={'state':'active','result':'success','exitStatus':0,'startsWithSession':True}
+        with self.assertRaisesRegex(ValueError,'stop the service'):
+            self.update()
+        self.assertEqual((plain/'coordinator.py').read_text(),'before versions')
+        self.assertFalse(plain.is_symlink())
+
+    def test_a_change_to_the_requirements_is_a_version_of_its_own(self):
+        self.update()
+        before=manage.os.readlink(self.root/'data/runtime')
+        later=self.root/'later-checkout'
+        for folder in ('runtime','templates'):
+            shutil.copytree(manage.ROOT/folder,later/folder)
+        (later/'requirements.txt').write_text('other==1\n')
+        with patch.object(manage,'ROOT',later):
+            self.assertEqual(self.update()['changed'],['runtime','environment'])
+        self.assertNotEqual(manage.os.readlink(self.root/'data/runtime'),before)
+
+    def test_an_environment_cut_short_while_it_was_made_is_made_again(self):
+        self.update()
+        (self.root/'data/venv/bin/pip').unlink()
+        self.commands.clear()
+        self.assertEqual(self.update()['changed'],['environment'])
+        self.assertTrue(any(command[1:3]==['-m','venv'] for command in self.commands))
 
     def test_doctor_reports_a_wrong_configuration_instead_of_failing(self):
         with patch.object(cfg,'PARTICIPANTS',()):
             report=manage.health(cfg,'linux')
         self.assertFalse(report['ok'])
         self.assertEqual([problem['kind'] for problem in report['problems']],['config'])
+
+
+class ServiceStateTests(unittest.TestCase):
+    """What the service manager's answer is read as; the manager itself is not asked."""
+
+    def test_launchd_reads_a_job_down_after_a_failing_exit_as_failed(self):
+        def launchctl(text,returncode=0):
+            return patch.object(manage.subprocess,'run',return_value=types.SimpleNamespace(returncode=returncode,stdout=text))
+        target=Path('io.github.browser-focus-sync.plist')
+        with launchctl('\tstate = running\n\tpid = 7\n\tlast exit code = 1\n'):
+            self.assertEqual(manage.service_state('mac',target)['state'],'active')
+        with launchctl('\tstate = not running\n\tlast exit code = 1\n'):
+            self.assertEqual(manage.service_state('mac',target)['state'],'failed')
+        with launchctl('\tstate = not running\n\tlast exit code = 0\n'):
+            down=manage.service_state('mac',target)
+        self.assertEqual((down['state'],down['startsWithSession']),('inactive',True))
+        with launchctl('',returncode=113):
+            self.assertEqual(manage.service_state('mac',target)['startsWithSession'],False)
 
 
 if __name__=='__main__':unittest.main()

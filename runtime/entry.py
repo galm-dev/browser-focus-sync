@@ -11,11 +11,6 @@ from __future__ import annotations
 import json
 import os
 import sys
-from pathlib import Path
-
-# The installed runtime is reached through a link that an update points at a newer
-# version: import everything from the version this daemon started in.
-sys.path[0] = str(Path(__file__).resolve().parent)
 
 USAGE = "usage: entry.py [role]"
 CONFIG_EXIT_STATUS = 78
@@ -45,8 +40,7 @@ def main() -> int:
         # Which code this daemon runs, for `manage.py doctor --json` after an update.
         record = cfg.STATE_DIR / "daemon.json"
         temporary = record.with_suffix(".tmp")
-        temporary.write_text(json.dumps({"pid": os.getpid(), "role": role,
-                                         "runtimeDigest": cfg.runtime_digest()}))
+        temporary.write_text(json.dumps({"pid": os.getpid(), "role": role, "codeDir": str(cfg.CODE_DIR)}))
         temporary.replace(record)
         if role in ("relay", "coordinator"):
             import asyncio

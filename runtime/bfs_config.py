@@ -1,7 +1,6 @@
 """Machine-local configuration. Never load settings from browser profiles."""
 from __future__ import annotations
 
-import hashlib
 import os
 import socket
 import sys
@@ -183,14 +182,6 @@ def validate_participant_config() -> None:
     if named == "coordinator" and get("mac", "linux_host"):
         raise ConfigError("sync.coordinator_id names this host, which also sets [mac] linux_host: "
                           "the coordinator host reaches no other coordinator")
-
-
-def runtime_digest(directory: Path | None = None) -> str:
-    """Digest of the runtime sources in a directory: which code an installation or a daemon holds."""
-    digest = hashlib.sha256()
-    for source in sorted((directory or CODE_DIR).glob("*.py")):
-        digest.update(source.name.encode() + b"\0" + source.read_bytes() + b"\0")
-    return digest.hexdigest()
 
 
 def lock_profile_daemon(platform: str):

@@ -103,8 +103,11 @@ Each runtime version is written whole in a folder of its own under
 `<data_dir>/runtimes`, and `<data_dir>/runtime` is a link to the current one.
 A daemon runs its helper scripts from the folder it started in, so a running
 daemon stays on its version until you restart its service, at a moment when no
-handoff is in flight. Earlier versions stay in `runtimes`; remove them once no
-daemon runs from them.
+handoff is in flight. A change to `requirements.txt` is a version too; the
+Python environment itself is one, updated in place. Earlier versions stay in
+`runtimes`; remove them once no daemon runs from them. A plain `runtime` folder
+left by an install from before versions is moved beside them, but not while its
+service runs from it: the update refuses and asks you to stop the service first.
 
 `doctor --json` prints one JSON object for a program to read and exits 0 only
 when `ok` is true. It reads only. Each entry of `problems` has a `kind`:
@@ -114,8 +117,9 @@ when `ok` is true. It reads only. Each entry of `problems` has a `kind`:
 | `config` | The configuration is wrong; `detail` says what |
 | `not-installed`, `service-not-installed` | Nothing installed for this configuration yet |
 | `runtime-outdated`, `service-outdated` | The installation differs from this checkout |
-| `service-failed` | The service manager gave up on the service |
-| `restart-needed` | The running daemon started before the installed runtime was updated |
+| `service-failed` | The service manager gave up on the service; under launchd, the job is down after a failing exit |
+| `service-stopped` | The service is set to start with the session (enabled under systemd, loaded under launchd) and is not running |
+| `restart-needed` | The running daemon started before the installed runtime was updated, or left no record of the runtime it started from |
 
 For an existing deployment, set `[paths] data_dir` and `state_dir` to its
 current state directories, and `socket_path` to its existing coordinator

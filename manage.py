@@ -33,9 +33,11 @@ def load_config(filename=None):
     return bfs_config
 
 
-def systemd_quote(value):
-    # systemd has its own escaping (not shell quoting).
-    return '"' + str(value).replace('\\', '\\\\').replace('"', '\\"').replace('%', '%%').replace('$', '$$') + '"'
+def systemd_quote(value, command=True):
+    # systemd has its own escaping (not shell quoting). `$` starts a variable only in a command
+    # line; in Environment= it is a plain character, and doubling it there would change the value.
+    quoted = str(value).replace('\\', '\\\\').replace('"', '\\"').replace('%', '%%')
+    return '"' + (quoted.replace('$', '$$') if command else quoted) + '"'
 
 
 def fill(template, values):
@@ -52,7 +54,7 @@ def service_files(kind, data, config, home, role="coordinator", headless=False, 
     if kind == "linux":
         template = ROOT / "templates" / (UNIT + ("-headless" if headless else "") + ".service")
         content = fill(template.read_text(), {
-            "ENVIRONMENT": "\n".join("Environment=" + systemd_quote(f"{name}={value}")
+            "ENVIRONMENT": "\n".join("Environment=" + systemd_quote(f"{name}={value}", command=False)
                                      for name, value in variables.items()),
             "PYTHON": systemd_quote(python), "ENTRY": systemd_quote(entry),
         })
@@ -141,11 +143,12 @@ def sync_runtime(data):
 
     A daemon runs its helper scripts from the folder it started in, on every
     cycle. Each version keeps its own folder under data/runtimes, so a running
-    daemon stays on one version, whole, until it is restarted.
+    daemon stays on one version, whole, until it is restarted. A change to the
+    requirements is a version too, so the daemon that predates it is told apart.
     """
     digest = hashlib.sha256()
-    for name in RUNTIME_FILES:
-        digest.update(name.encode() + b"\0" + (ROOT / "runtime" / name).read_bytes() + b"\0")
+    for source in [ROOT / "runtime" / name for name in RUNTIME_FILES] + [ROOT / "requirements.txt"]:
+        digest.update(source.name.encode() + b"\0" + source.read_bytes() + b"\0")
     wanted = Path("runtimes") / digest.hexdigest()[:16]
     link = data / "runtime"
     if link.is_symlink() and Path(os.readlink(link)) == wanted and runtime_is_whole(link):
@@ -174,7 +177,8 @@ def sync_environment(data):
     python = data / "venv/bin/python"
     stamp = data / "venv/requirements.sha256"
     wanted = hashlib.sha256((ROOT / "requirements.txt").read_bytes()).hexdigest()
-    created = not python.exists()
+    # Without pip the environment's creation was cut short: make it again.
+    created = not python.exists() or not (data / "venv/bin/pip").exists()
     if created:
         subprocess.run([sys.executable, "-m", "venv", str(data / "venv")], check=True)
     if not created and stamp.is_file() and stamp.read_text() == wanted:
@@ -207,6 +211,10 @@ def install(cfg, kind, dry_run, update=False):
     if not update and (data.exists() or target.exists()):
         raise ValueError("Destination already exists. Refusing to overwrite an existing installation; "
                          "`install --update` updates one in place.")
+    plain = data / "runtime"
+    if plain.is_dir() and not plain.is_symlink() and service_state(kind, target)["state"] == "active":
+        raise ValueError(f"{plain} was installed before runtime versions and {target.name} runs from it: "
+                         "stop the service, run `install --update`, then start it")
     cfg.prepare_directories()
     changed = []
     if sync_runtime(data):
@@ -231,26 +239,32 @@ def install(cfg, kind, dry_run, update=False):
 
 def service_state(kind, target):
     """What the service manager says of the service; `unknown` where it cannot be asked."""
-    unknown = {"state": "unknown", "result": None, "exitStatus": None}
+    unknown = {"state": "unknown", "result": None, "exitStatus": None, "startsWithSession": None}
     try:
         if kind == "linux":
             shown = subprocess.run(
-                ["systemctl", "--user", "show", target.name, "--property=ActiveState,Result,ExecMainStatus"],
+                ["systemctl", "--user", "show", target.name,
+                 "--property=ActiveState,Result,ExecMainStatus,UnitFileState"],
                 text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30, check=False)
             if shown.returncode != 0:
                 return unknown
             fields = dict(line.split("=", 1) for line in shown.stdout.splitlines() if "=" in line)
             status = fields.get("ExecMainStatus", "")
             return {"state": fields.get("ActiveState") or "unknown", "result": fields.get("Result") or None,
-                    "exitStatus": int(status) if status.isdigit() else None}
+                    "exitStatus": int(status) if status.isdigit() else None,
+                    "startsWithSession": fields.get("UnitFileState") == "enabled"}
         shown = subprocess.run(["launchctl", "print", f"gui/{os.getuid()}/{target.stem}"],
                                text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30, check=False)
-        if shown.returncode != 0:
-            return {"state": "inactive", "result": None, "exitStatus": None}
+        if shown.returncode != 0:  # Not loaded.
+            return {"state": "inactive", "result": None, "exitStatus": None, "startsWithSession": False}
         state = re.search(r"^\s*state = (.+)$", shown.stdout, re.MULTILINE)
         status = re.search(r"^\s*last exit code = (\d+)", shown.stdout, re.MULTILINE)
-        return {"state": "active" if state and state.group(1).strip() == "running" else "inactive",
-                "result": None, "exitStatus": int(status.group(1)) if status else None}
+        exit_status = int(status.group(1)) if status else None
+        if state and state.group(1).strip() == "running":
+            active = "active"
+        else:  # launchd has no failed state: a job that is down after a failing exit is one.
+            active = "failed" if exit_status else "inactive"
+        return {"state": active, "result": None, "exitStatus": exit_status, "startsWithSession": True}
     except (OSError, subprocess.TimeoutExpired):
         return unknown
 
@@ -260,7 +274,7 @@ def daemon_runs_installed_runtime(cfg, installed):
     try:
         record = json.loads((cfg.STATE_DIR / "daemon.json").read_text())
         os.kill(record["pid"], 0)
-        return record["runtimeDigest"] == cfg.runtime_digest(installed.resolve())
+        return Path(record["codeDir"]) == installed.resolve()
     except (OSError, ValueError, KeyError, TypeError):
         return None
 
@@ -297,6 +311,10 @@ def health(cfg, kind):
         report["daemon"] = {"runsInstalledRuntime": runs}
         if runs is False:
             problems.append({"kind": "restart-needed", "detail": f"the running daemon started before the runtime at {installed} was updated: restart {target.name} at a quiet moment"})
+        elif runs is None:
+            problems.append({"kind": "restart-needed", "detail": f"the running daemon left no record of the runtime it started from, so it may predate the one at {installed}: restart {target.name} at a quiet moment"})
+    if service["state"] == "inactive" and service["startsWithSession"]:
+        problems.append({"kind": "service-stopped", "detail": f"{target.name} is set to start with the session and is not running"})
     report["ok"] = not problems
     return report
 
