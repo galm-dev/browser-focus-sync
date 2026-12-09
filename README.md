@@ -118,7 +118,7 @@ when `ok` is true. It reads only. Each entry of `problems` has a `kind`:
 | `not-installed`, `service-not-installed` | Nothing installed for this configuration yet |
 | `runtime-outdated`, `service-outdated` | The installation differs from this checkout |
 | `service-failed` | The service manager gave up on the service; under launchd, the job is down after a failing exit |
-| `service-stopped` | The service is set to start with the session (enabled under systemd, loaded under launchd) and is not running |
+| `service-stopped` | The service is set to start with the session (enabled under systemd, loaded under launchd), that session is up, and the service is not running. A unit of the graphical session is not reported while nobody is logged in to one |
 | `restart-needed` | The running daemon started before the installed runtime was updated, or left no record of the runtime it started from |
 
 For an existing deployment, set `[paths] data_dir` and `state_dir` to its

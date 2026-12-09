@@ -133,7 +133,7 @@ class UpdateTests(unittest.TestCase):
                      patch.object(cfg,'PARTICIPANTS',('host-a','host-b')),patch.object(cfg,'_configured_participants',['host-a','host-b']),
                      patch.object(cfg,'DATA_DIR',self.root/'data'),patch.object(cfg,'STATE_DIR',self.root/'state'),
                      patch.object(manage.Path,'home',return_value=self.root/'home'),
-                     patch.object(manage,'service_state',side_effect=lambda kind,target:{'startsWithSession':False,**self.state}),
+                     patch.object(manage,'service_state',side_effect=lambda kind,target:{'startsWithSession':False,'sessionIsUp':True,**self.state}),
                      patch.object(manage.subprocess,'run',side_effect=self.fake_run)):
             item.start();self.addCleanup(item.stop)
         self.commands=[]
@@ -226,6 +226,8 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(self.problems(),[])
         self.state['startsWithSession']=True
         self.assertEqual(self.problems(),['service-stopped'])
+        self.state['sessionIsUp']=False
+        self.assertEqual(self.problems(),[])
 
     def test_update_refuses_a_runtime_folder_from_before_versions_while_its_daemon_runs(self):
         plain=self.root/'data/runtime';plain.mkdir(parents=True)
@@ -277,6 +279,20 @@ class ServiceStateTests(unittest.TestCase):
         self.assertEqual((down['state'],down['startsWithSession']),('inactive',True))
         with launchctl('',returncode=113):
             self.assertEqual(manage.service_state('mac',target)['startsWithSession'],False)
+
+    def test_systemd_reads_whether_the_session_the_unit_starts_with_is_up(self):
+        target=Path('browser-focus-sync.service')
+        shown='ActiveState=inactive\nResult=success\nExecMainStatus=0\nUnitFileState=enabled\nWantedBy=graphical-session.target\n'
+        for session_returncode,session_is_up in ((0,True),(3,False)):
+            asked=[]
+            def systemctl(command,**_):
+                asked.append(command)
+                if 'show' in command:return types.SimpleNamespace(returncode=0,stdout=shown)
+                return types.SimpleNamespace(returncode=session_returncode,stdout='')
+            with patch.object(manage.subprocess,'run',side_effect=systemctl):
+                state=manage.service_state('linux',target)
+            self.assertEqual((state['state'],state['startsWithSession'],state['sessionIsUp']),('inactive',True,session_is_up))
+            self.assertEqual(asked[1],['systemctl','--user','is-active','--quiet','graphical-session.target'])
 
 
 if __name__=='__main__':unittest.main()
