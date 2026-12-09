@@ -15,6 +15,7 @@ import sys
 
 import bridge_client
 import bfs_config as cfg
+import structure
 from pathlib import Path
 
 from marionette_driver.errors import MarionetteException
@@ -22,7 +23,7 @@ from marionette_driver.marionette import Marionette
 
 MAX_RECORDS = 5000
 
-PRELUDE = """
+PRELUDE = structure.LOCAL_ONLY_JS + """
 const done = arguments[arguments.length - 1];
 const multiparticipant = arguments[arguments.length - 2] === true;
 const { ZenSpacesSyncModel, recordDigest } = ChromeUtils.importESModule(
@@ -48,14 +49,35 @@ const collect = async () => {
   await SessionSaver.run();
   ZenSpacesSyncModel.invalidate();
 };
+// Protocol 2 tabs that only this machine can show stay here: they are neither
+// sent nor named by a Space, folder, split or the essentials. A split is shared
+// only when all its tabs are, as in Zen's own projection.
+const localTabIds = () => multiparticipant
+  ? new Set([...ZenSpacesSyncModel.projections()]
+      .filter(([, record]) => record.kind === "tab" && localOnlyUrl(record.data.url)).map(([id]) => id))
+  : new Set();
+const localOnly = (projected, local = localTabIds()) =>
+  (projected.kind === "tab" && local.has(projected.data.tabId)) ||
+  (projected.kind === "split" && (projected.data.tabs || []).some(id => local.has(id)));
 const transportData = (projected, forDigest = false) => {
   const data = { ...projected.data };
   if (!multiparticipant) return data;
+  const local = localTabIds();
   // Empty local surfaces can appear in native child order without a page
   // projection. They must not become shared ordering or deletion authority.
   if (Array.isArray(data.children)) {
-    const shared = new Set([...ZenSpacesSyncModel.projections()].map(([id]) => id));
-    data.children = data.children.filter(id => shared.has(id));
+    const projections = [...ZenSpacesSyncModel.projections()];
+    const shared = new Set(projections.filter(([, record]) => !localOnly(record, local)).map(([id]) => id));
+    // Zen names a split's tabs only through the split. Where the split stays
+    // local, its shared tabs stand in its place, as they do on other machines.
+    const localSplits = new Map(projections
+      .filter(([, record]) => record.kind === "split" && localOnly(record, local))
+      .map(([id, record]) => [id, record.data.tabs || []]));
+    data.children = data.children.flatMap(id => localSplits.get(id) || [id]).filter(id => shared.has(id));
+  }
+  if (projected.kind === "layout" && data.essentials) {
+    data.essentials = Object.fromEntries(Object.entries(data.essentials)
+      .map(([key, ids]) => [key, ids.filter(id => !local.has(id))]).filter(([, ids]) => ids.length));
   }
   // A loaded page keeps its own fetched favicon in the native applier.
   // Static user icons remain shared; ordinary cache differences do not.
@@ -67,7 +89,9 @@ const transportData = (projected, forDigest = false) => {
 };
 const digests = () => {
   const result = {};
+  const local = localTabIds();
   for (const [id, projected] of ZenSpacesSyncModel.projections()) {
+    if (localOnly(projected, local)) continue;
     result[id] = [projected.kind, recordDigest(projected.kind, transportData(projected, true))];
   }
   return result;
@@ -83,7 +107,7 @@ const presentIds = () => {
 };
 const exportRecord = id => {
   const projected = ZenSpacesSyncModel.projectRecord(id);
-  if (!projected) return null;
+  if (!projected || localOnly(projected)) return null;
   const data = transportData(projected);
   if (typeof data.icon === "string" && data.icon.startsWith("data:") && data.icon.length > 100000) {
     data.icon = null;
@@ -115,8 +139,8 @@ APPLY = PRELUDE + """
 const [payload] = arguments;
 const { ZenSpacesSyncApplier } = ChromeUtils.importESModule(
   "resource:///modules/zen/ZenSpacesSyncApplier.sys.mjs");
-const tabRecords = payload.tabRecords || [];
-const records = payload.records || [];
+let tabRecords = payload.tabRecords || [];
+let records = payload.records || [];
 const closing = new Set(payload.closingTabIds || []);
 const exists = record => {
   const kind = record.cleartext.kind;
@@ -143,6 +167,18 @@ const survivors = (kind, id) => win.gBrowser.tabs.filter(tab =>
 (async () => {
   await win.gZenWorkspaces.promiseInitialized;
   await collect();
+  // A closure decided on another machine never closes a tab that is local-only
+  // here: copies made before the rule are no longer the same shared tab.
+  const local = localTabIds();
+  const keptLocal = [...closing].filter(id => local.has(id));
+  for (const id of keptLocal) closing.delete(id);
+  // Nor does a record from elsewhere replace it or create a local-only page here
+  // (sent by a participant still on older code, or queued before this rule).
+  const stayLocal = record => record.cleartext.kind === "tab" &&
+    (local.has(record.id) || (multiparticipant && localOnlyUrl(record.cleartext.data.url)));
+  keptLocal.push(...[...tabRecords, ...records].filter(stayLocal).map(record => record.id));
+  tabRecords = tabRecords.filter(record => !stayLocal(record));
+  records = records.filter(record => !stayLocal(record));
   const before = digests();
   // An update for something this side no longer has is not a creation:
   // resurrecting it would undo a deletion made here.
@@ -235,6 +271,7 @@ const survivors = (kind, id) => win.gBrowser.tabs.filter(tab =>
     skipped,
     deleted,
     kept,
+    keptLocal,
     before,
     records: digests(),
     presentIds: [...present],
