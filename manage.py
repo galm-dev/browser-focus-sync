@@ -132,40 +132,30 @@ def write_if_changed(target, content, mode):
     return True
 
 
+def requirements_digest():
+    return hashlib.sha256((ROOT / "requirements.txt").read_bytes()).hexdigest()
+
+
+def environment_is_whole(venv):
+    """Whether `venv` was made to the end with this checkout's requirements; the stamp is written last."""
+    stamp = venv / "requirements.sha256"
+    return (venv / "bin/python").exists() and stamp.is_file() and stamp.read_text() == requirements_digest()
+
+
 def runtime_is_whole(runtime):
     return all((runtime / name).is_file()
                and (runtime / name).read_bytes() == (ROOT / "runtime" / name).read_bytes()
-               for name in RUNTIME_FILES)
+               for name in RUNTIME_FILES) and environment_is_whole(runtime / "venv")
 
 
-def sync_runtime(data):
-    """Point data/runtime at this checkout's runtime, written whole in a folder of its own.
-
-    A daemon runs its helper scripts from the folder it started in, on every
-    cycle. Each version keeps its own folder under data/runtimes, so a running
-    daemon stays on one version, whole, until it is restarted. A change to the
-    requirements is a version too, so the daemon that predates it is told apart.
-    """
-    digest = hashlib.sha256()
-    for source in [ROOT / "runtime" / name for name in RUNTIME_FILES] + [ROOT / "requirements.txt"]:
-        digest.update(source.name.encode() + b"\0" + source.read_bytes() + b"\0")
-    wanted = Path("runtimes") / digest.hexdigest()[:16]
-    link = data / "runtime"
-    if link.is_symlink() and Path(os.readlink(link)) == wanted and runtime_is_whole(link):
+def point(link, wanted):
+    """Make `link` a symbolic link to `wanted`, in one step."""
+    if link.is_symlink() and Path(os.readlink(link)) == wanted:
         return False
-    version = data / wanted
-    if not runtime_is_whole(version):
-        staging = version.with_name(version.name + ".tmp")
-        shutil.rmtree(staging, ignore_errors=True)
-        staging.mkdir(parents=True, mode=0o700)
-        for name in RUNTIME_FILES:
-            write_if_changed(staging / name, (ROOT / "runtime" / name).read_bytes(), 0o600)
-        shutil.rmtree(version, ignore_errors=True)
-        staging.rename(version)
     if link.exists() and not link.is_symlink():
         # A plain folder written by an install before versions; kept beside them.
-        link.rename(data / "runtimes" / f"before-versions-{time.time_ns()}")
-    temporary = data / "runtime.tmp"
+        link.rename(link.parent / wanted.parent / f"before-versions-{time.time_ns()}")
+    temporary = link.with_name(link.name + ".tmp")
     temporary.unlink(missing_ok=True)
     temporary.symlink_to(wanted)
     temporary.replace(link)
@@ -173,19 +163,57 @@ def sync_runtime(data):
 
 
 def sync_environment(data):
-    """The installation's own Python environment, with the pinned requirements."""
-    python = data / "venv/bin/python"
-    stamp = data / "venv/requirements.sha256"
-    wanted = hashlib.sha256((ROOT / "requirements.txt").read_bytes()).hexdigest()
-    # Without pip the environment's creation was cut short: make it again.
-    created = not python.exists() or not (data / "venv/bin/pip").exists()
-    if created:
-        subprocess.run([sys.executable, "-m", "venv", str(data / "venv")], check=True)
-    if not created and stamp.is_file() and stamp.read_text() == wanted:
-        return False
-    subprocess.run([str(python), "-m", "pip", "install", "-r", str(ROOT / "requirements.txt")], check=True)
-    stamp.write_text(wanted)
-    return True
+    """Point data/venv at a Python environment with this checkout's pinned requirements.
+
+    A daemon imports from the environment it started in, and runs its helper
+    scripts with it, for as long as it lives. Each set of requirements keeps
+    its own folder under data/venvs, so an update never changes the packages
+    under a running daemon.
+    """
+    wanted = Path("venvs") / requirements_digest()[:16]
+    venv = data / wanted
+    made = not environment_is_whole(venv)
+    if made:
+        # Both commands keep what is already there, so one cut short is carried on.
+        subprocess.run([sys.executable, "-m", "venv", str(venv)], check=True)
+        subprocess.run([str(venv / "bin/python"), "-m", "pip", "install", "-r", str(ROOT / "requirements.txt")],
+                       check=True)
+        write_if_changed(venv / "requirements.sha256", requirements_digest().encode(), 0o600)
+    return point(data / "venv", wanted) or made
+
+
+def sync_runtime(data):
+    """Point data/runtime at this checkout's runtime, written whole in a folder of its own.
+
+    A daemon runs its helper scripts from the folder it started in, on every
+    cycle. Each version keeps its own folder under data/runtimes, so a running
+    daemon stays on one version, whole, until it is restarted. The folder names
+    its Python environment as `venv`, which entry.py continues in. A change to
+    the requirements is a version too, so the daemon that predates it is told
+    apart.
+    """
+    digest = hashlib.sha256()
+    for source in [ROOT / "runtime" / name for name in RUNTIME_FILES] + [ROOT / "requirements.txt"]:
+        digest.update(source.name.encode() + b"\0" + source.read_bytes() + b"\0")
+    wanted = Path("runtimes") / digest.hexdigest()[:16]
+    version = data / wanted
+    environment = Path("../../venvs") / requirements_digest()[:16]
+    made = not version.is_dir()
+    if made:
+        staging = version.with_name(version.name + ".tmp")
+        shutil.rmtree(staging, ignore_errors=True)
+        staging.mkdir(parents=True, mode=0o700)
+        for name in RUNTIME_FILES:
+            write_if_changed(staging / name, (ROOT / "runtime" / name).read_bytes(), 0o600)
+        (staging / "venv").symlink_to(environment)
+        staging.rename(version)
+    elif not runtime_is_whole(version):
+        # A daemon may run from this folder, so it is never taken away: each file is put right in one step.
+        made = True
+        for name in RUNTIME_FILES:
+            write_if_changed(version / name, (ROOT / "runtime" / name).read_bytes(), 0o600)
+        point(version / "venv", environment)
+    return point(data / "runtime", wanted) or made
 
 
 def sync_idle_helper(data):
@@ -211,15 +239,17 @@ def install(cfg, kind, dry_run, update=False):
     if not update and (data.exists() or target.exists()):
         raise ValueError("Destination already exists. Refusing to overwrite an existing installation; "
                          "`install --update` updates one in place.")
-    plain = data / "runtime"
-    if plain.is_dir() and not plain.is_symlink() and service_state(kind, target)["state"] == "active":
-        raise ValueError(f"{plain} was installed before runtime versions and {target.name} runs from it: "
-                         "stop the service, run `install --update`, then start it")
+    for plain in (data / "runtime", data / "venv"):
+        if plain.is_dir() and not plain.is_symlink() and service_state(kind, target)["state"] == "active":
+            raise ValueError(f"{plain} was installed before versions and {target.name} runs from it: "
+                             "stop the service, run `install --update`, then start it")
     cfg.prepare_directories()
     changed = []
+    # The runtime names its environment, so the environment is there first.
+    environment_changed = sync_environment(data)
     if sync_runtime(data):
         changed.append("runtime")
-    if sync_environment(data):
+    if environment_changed:
         changed.append("environment")
     if kind == "linux" and role == "coordinator" and not cfg.MULTIPARTICIPANT and sync_idle_helper(data):
         changed.append("idle-helper")
@@ -303,7 +333,7 @@ def health(cfg, kind):
     if not installed.is_dir():
         problems.append({"kind": "not-installed", "detail": f"no runtime at {installed}: run `manage.py install --update`"})
     elif not current:
-        problems.append({"kind": "runtime-outdated", "detail": f"{installed} differs from {ROOT / 'runtime'}: run `manage.py install --update`"})
+        problems.append({"kind": "runtime-outdated", "detail": f"{installed} or its Python environment differs from {ROOT}: run `manage.py install --update`"})
     definition = target.read_bytes() if target.is_file() else None
     service = report["service"] = {"definition": str(target), "definitionCurrent": definition == content,
                                    **service_state(kind, target)}

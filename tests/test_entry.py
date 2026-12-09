@@ -1,5 +1,6 @@
 """The one entry point, run as the service runs it; no browser, no daemon left behind."""
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -47,6 +48,36 @@ class EntryPoint(unittest.TestCase):
 
     def test_an_argument_it_does_not_know_is_a_usage_error(self):
         self.assertEqual(self.entry("", "coordinator").returncode, 2)
+
+    def test_an_installed_runtime_continues_in_the_environment_it_names(self):
+        # As installed: the service starts the current environment through a link an update has moved on.
+        data = self.root / "data"
+        probe = self.root / "started-in"
+        for name in ("older", "current"):
+            environment = data / "venvs" / name
+            subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(environment)], check=True)
+            packages = subprocess.run(
+                [str(environment / "bin/python"), "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
+                text=True, capture_output=True, check=True).stdout.strip()
+            Path(packages, "probe.pth").write_text(
+                f"import sys; open({str(probe)!r}, 'a').write(sys.prefix + chr(10))\n")
+        version = data / "runtimes" / "version"
+        version.mkdir(parents=True)
+        for name in ("entry.py", "bfs_config.py"):
+            shutil.copy2(ENTRY.parent / name, version / name)
+        (version / "venv").symlink_to("../../venvs/older")
+        (data / "venv").symlink_to("venvs/current")
+        (data / "runtime").symlink_to("runtimes/version")
+        config = self.root / "config.toml"
+        config.write_text(f'[paths]\ndata_dir = "{data}"\nstate_dir = "{self.root}/state"\n'
+                          '[sync]\nmultiparticipant = true\nrelay = true\nparticipants = ["host-a"]\n')
+        run = subprocess.run([str(data / "venv/bin/python"), str(data / "runtime/entry.py"), "role"],
+                             text=True, capture_output=True, timeout=60,
+                             env={**os.environ, "BROWSER_FOCUS_SYNC_CONFIG": str(config)})
+        self.assertEqual((run.returncode, run.stdout), (0, "relay\n"), run.stderr)
+        # Each start writes its environment, some interpreters more than once: started in one, continued in the other.
+        self.assertEqual(list(dict.fromkeys(probe.read_text().splitlines())),
+                         [str(data / "venv"), os.path.realpath(data / "venvs/older")])
 
 
 if __name__ == "__main__":

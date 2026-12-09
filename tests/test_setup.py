@@ -251,10 +251,67 @@ class UpdateTests(unittest.TestCase):
 
     def test_an_environment_cut_short_while_it_was_made_is_made_again(self):
         self.update()
-        (self.root/'data/venv/bin/pip').unlink()
+        (self.root/'data/venv/requirements.sha256').unlink()
+        self.assertEqual(self.problems(),['runtime-outdated'])
         self.commands.clear()
         self.assertEqual(self.update()['changed'],['environment'])
         self.assertTrue(any(command[1:3]==['-m','venv'] for command in self.commands))
+        self.assertEqual(self.problems(),[])
+
+    def test_a_change_to_the_requirements_leaves_the_environment_of_a_running_daemon_as_it_was(self):
+        self.update()
+        data=self.root/'data'
+        older_runtime=(data/'runtime').resolve();older_environment=(data/'venv').resolve()
+        self.assertEqual((older_runtime/'venv').resolve(),older_environment)
+        held={path:path.read_bytes() for path in older_environment.rglob('*') if path.is_file()}
+        later=self.root/'later-checkout'
+        for folder in ('runtime','templates'):
+            shutil.copytree(manage.ROOT/folder,later/folder)
+        (later/'requirements.txt').write_text('other==1\n')
+        self.commands.clear()
+        with patch.object(manage,'ROOT',later):
+            self.update()
+            self.assertTrue(manage.runtime_is_whole(data/'runtime'))
+        # The folder a daemon started in still names the environment it started in, untouched.
+        self.assertEqual((older_runtime/'venv').resolve(),older_environment)
+        self.assertEqual({path:path.read_bytes() for path in older_environment.rglob('*') if path.is_file()},held)
+        self.assertFalse(any(str(older_environment) in str(word) for command in self.commands for word in command))
+        self.assertNotEqual((data/'venv').resolve(),older_environment)
+        self.assertEqual((data/'runtime/venv').resolve(),(data/'venv').resolve())
+
+    def test_a_repair_cut_short_leaves_the_folder_a_daemon_runs_from(self):
+        self.update()
+        version=(self.root/'data/runtime').resolve()
+        (version/'coordinator.py').write_text('damaged')
+        write=manage.write_if_changed
+        def cut_short(target,content,mode):
+            self.assertTrue((version/'sync_now.py').is_file())
+            if target.name=='structure.py':
+                raise KeyboardInterrupt
+            return write(target,content,mode)
+        with patch.object(manage,'write_if_changed',side_effect=cut_short),patch.object(manage.shutil,'rmtree') as removed,self.assertRaises(KeyboardInterrupt):
+            self.update()
+        removed.assert_not_called()
+        self.assertEqual((self.root/'data/runtime').resolve(),version)
+        self.assertEqual(sorted(path.name for path in version.iterdir()),sorted([*manage.RUNTIME_FILES,'venv']))
+        self.assertEqual(self.update()['changed'],[])
+
+    def test_update_takes_over_an_environment_folder_written_before_versions(self):
+        plain=self.root/'data/venv';(plain/'bin').mkdir(parents=True)
+        (plain/'bin/python').write_text('before versions')
+        self.assertIn('environment',self.update()['changed'])
+        self.assertTrue(plain.is_symlink())
+        kept=[folder for folder in (self.root/'data/venvs').iterdir() if folder.name.startswith('before-versions-')]
+        self.assertEqual((kept[0]/'bin/python').read_text(),'before versions')
+
+    def test_update_refuses_an_environment_folder_from_before_versions_while_its_daemon_runs(self):
+        self.update()
+        link=self.root/'data/venv';environment=link.resolve()
+        link.unlink();environment.rename(link)
+        self.state={'state':'active','result':'success','exitStatus':0,'startsWithSession':True}
+        with self.assertRaisesRegex(ValueError,'stop the service'):
+            self.update()
+        self.assertFalse(link.is_symlink())
 
     def test_doctor_reports_a_wrong_configuration_instead_of_failing(self):
         with patch.object(cfg,'PARTICIPANTS',()):

@@ -101,13 +101,17 @@ It prints one JSON line with what `changed`. Baselines, state and the browser
 profile are never touched, and **nothing is started, stopped or restarted**.
 Each runtime version is written whole in a folder of its own under
 `<data_dir>/runtimes`, and `<data_dir>/runtime` is a link to the current one.
-A daemon runs its helper scripts from the folder it started in, so a running
-daemon stays on its version until you restart its service, at a moment when no
-handoff is in flight. A change to `requirements.txt` is a version too; the
-Python environment itself is one, updated in place. Earlier versions stay in
-`runtimes`; remove them once no daemon runs from them. A plain `runtime` folder
-left by an install from before versions is moved beside them, but not while its
-service runs from it: the update refuses and asks you to stop the service first.
+Each set of pinned requirements has a Python environment of its own under
+`<data_dir>/venvs`, `<data_dir>/venv` is a link to the current one, and a
+runtime folder names the environment it was installed with. A daemon runs its
+helper scripts from the folder it started in, with that folder's environment,
+so a running daemon stays on its version, packages included, until you restart
+its service, at a moment when no handoff is in flight. A change to
+`requirements.txt` is a version too. Earlier versions stay in `runtimes` and
+`venvs`; remove them once no daemon runs from them. A plain `runtime` or `venv`
+folder left by an install from before versions is moved beside them, but not
+while its service runs from it: the update refuses and asks you to stop the
+service first.
 
 `doctor --json` prints one JSON object for a program to read and exits 0 only
 when `ok` is true. It reads only. Each entry of `problems` has a `kind`:

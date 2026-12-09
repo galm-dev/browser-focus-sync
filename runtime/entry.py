@@ -14,6 +14,26 @@ import sys
 
 USAGE = "usage: entry.py [role]"
 CONFIG_EXIT_STATUS = 78
+CONTINUED_IN = "BROWSER_FOCUS_SYNC_CONTINUED_IN"
+
+
+def continue_in_own_environment() -> None:
+    """Run in the Python environment this code was installed with.
+
+    An installed runtime folder names its environment as `venv`. The service
+    starts whichever environment is current, through a link that an update
+    moves; the daemon, and the helper scripts it runs with its own interpreter,
+    stay on the one this folder names. A source checkout names none.
+    """
+    code_dir = os.path.dirname(os.path.realpath(__file__))
+    environment = os.path.realpath(os.path.join(code_dir, "venv"))
+    python = os.path.join(environment, "bin", "python")
+    running_in = os.path.dirname(os.path.dirname(os.path.abspath(sys.executable)))
+    # The variable keeps an interpreter that reports another path of its own from starting itself over.
+    if running_in == environment or not os.path.isfile(python) or os.environ.get(CONTINUED_IN) == python:
+        return
+    os.execve(python, [python, os.path.join(code_dir, "entry.py"), *sys.argv[1:]],
+              {**os.environ, CONTINUED_IN: python})
 
 
 def refuse(error: Exception) -> int:
@@ -25,6 +45,7 @@ def main() -> int:
     if sys.argv[1:] not in ([], ["role"]):
         print(USAGE, file=sys.stderr)
         return 2
+    continue_in_own_environment()
     try:
         # Importing reads only this machine's configuration file.
         import bfs_config as cfg
