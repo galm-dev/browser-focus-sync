@@ -6,21 +6,21 @@ import hashlib
 import json
 import os
 import platform
-import plistlib
-import shlex
-import shutil
+import re
 import subprocess
 import sys
-import time
 from pathlib import Path
+from xml.sax.saxutils import escape as xml_escape
 
 ROOT = Path(__file__).resolve().parent
 RUNTIME_FILES = (
     "bfs_config.py", "coordinator.py", "linux_control.py", "mac_agent.py",
     "sync_now.py", "structure.py", "structure_records.py", "bridge_client.py",
-    "export_tab_records.py", "focusctl.py",
+    "export_tab_records.py", "focusctl.py", "windows_control.py", "entry.py",
 )
 LABEL = "io.github.browser-focus-sync"
+UNIT = "browser-focus-sync"
+CONFIG_EXIT_STATUS = 78
 
 
 def load_config(filename=None):
@@ -36,28 +36,64 @@ def systemd_quote(value):
     return '"' + str(value).replace('\\', '\\\\').replace('"', '\\"').replace('%', '%%').replace('$', '$$') + '"'
 
 
-def service_files(kind, data, config, home):
+def fill(template, values):
+    """One pass over the template, so a value is never read as another @NAME@."""
+    return re.sub(r"@([A-Z]+)@", lambda match: values[match.group(1)], template)
+
+
+def service_files(kind, data, config, home, role="coordinator", headless=False, environment=None):
+    """Where this role's service definition goes, and its bytes, from templates/."""
     python = data / "venv/bin/python"
+    entry = data / "runtime/entry.py"
+    variables = {"BROWSER_FOCUS_SYNC_CONFIG": str(config), **(environment or {})}
+    suffix = "-relay" if role == "relay" else ""
     if kind == "linux":
-        content = "\n".join([
-            "[Unit]", "Description=Browser focus handoff coordinator",
-            "After=graphical-session.target", "PartOf=graphical-session.target", "",
-            "[Service]", "Type=simple", "UMask=0077",
-            "Environment=" + systemd_quote("BROWSER_FOCUS_SYNC_CONFIG=" + str(config)),
-            "ExecStart=" + systemd_quote(python) + " " + systemd_quote(data / "runtime/coordinator.py"),
-            "Restart=on-failure", "RestartSec=5", "",
-            "[Install]", "WantedBy=graphical-session.target", "",
-        ])
-        return home / ".config/systemd/user/browser-focus-sync.service", content.encode()
-    content = plistlib.dumps({
-        "Label": LABEL,
-        "ProgramArguments": [str(python), str(data / "runtime/mac_agent.py")],
-        "EnvironmentVariables": {"BROWSER_FOCUS_SYNC_CONFIG": str(config)},
-        "RunAtLoad": True, "KeepAlive": True, "ThrottleInterval": 10,
-        "StandardOutPath": str(data / "agent.log"),
-        "StandardErrorPath": str(data / "agent.log"),
+        template = ROOT / "templates" / (UNIT + ("-headless" if headless else "") + ".service")
+        content = fill(template.read_text(), {
+            "ENVIRONMENT": "\n".join("Environment=" + systemd_quote(f"{name}={value}")
+                                     for name, value in variables.items()),
+            "PYTHON": systemd_quote(python), "ENTRY": systemd_quote(entry),
+        })
+        return home / ".config/systemd/user" / (UNIT + suffix + ".service"), content.encode()
+    label = LABEL + suffix
+    content = fill((ROOT / "templates" / (LABEL + ".plist")).read_text(), {
+        "LABEL": xml_escape(label),
+        "ENVIRONMENT": "\n".join(f"    <key>{xml_escape(name)}</key>\n    <string>{xml_escape(value)}</string>"
+                                 for name, value in variables.items()),
+        "PYTHON": xml_escape(str(python)), "ENTRY": xml_escape(str(entry)),
+        "LOG": xml_escape(str(data / "agent.log")),
     })
-    return home / "Library/LaunchAgents" / (LABEL + ".plist"), content
+    return home / "Library/LaunchAgents" / (label + ".plist"), content.encode()
+
+
+def service_environment(cfg):
+    """Extra variables this machine's service needs, from [service] environment."""
+    table = cfg.get("service", "environment", {})
+    if not isinstance(table, dict) or not all(
+        re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) and isinstance(value, str) and "\n" not in value
+        for name, value in table.items()
+    ):
+        raise cfg.ConfigError("[service] environment must be a table of NAME = \"one-line value\"")
+    if "BROWSER_FOCUS_SYNC_CONFIG" in table:
+        raise cfg.ConfigError("[service] environment cannot set BROWSER_FOCUS_SYNC_CONFIG: the service names its own file")
+    return table
+
+
+def browser_section(cfg, kind):
+    """The configuration section that names this machine's browser."""
+    return "windows" if cfg.get("windows", "profile") else kind
+
+
+def service_plan(cfg, kind):
+    """The role this configuration names and its service definition; refuses a wrong configuration."""
+    cfg.validate_participant_config()
+    role = cfg.role()
+    section = None if role == "relay" else browser_section(cfg, kind)
+    if section:
+        cfg.profile(section)  # Fail before installing if the chosen profile is wrong.
+    target, content = service_files(kind, cfg.DATA_DIR, cfg.CONFIG_FILE, Path.home(), role,
+                                    role == "relay" or section == "windows", service_environment(cfg))
+    return role, target, content
 
 
 def inventory(cfg, kind):
@@ -82,31 +118,155 @@ def require_alignment(own, peer):
             raise ValueError(f"Sessions differ ({key}). Back up and reconcile first; no baseline written.")
 
 
-def install(cfg, kind, dry_run):
-    cfg.profile(kind)  # Fail before installing if the chosen profile is wrong.
+def write_if_changed(target, content, mode):
+    if target.is_file() and target.read_bytes() == content:
+        return False
+    temporary = target.with_name(target.name + ".tmp")
+    temporary.write_bytes(content)
+    temporary.chmod(mode)
+    temporary.replace(target)
+    return True
+
+
+def sync_runtime(runtime):
+    runtime.mkdir(mode=0o700, exist_ok=True)
+    changed = [name for name in RUNTIME_FILES
+               if write_if_changed(runtime / name, (ROOT / "runtime" / name).read_bytes(), 0o600)]
+    return bool(changed)
+
+
+def sync_environment(data):
+    """The installation's own Python environment, with the pinned requirements."""
+    python = data / "venv/bin/python"
+    stamp = data / "venv/requirements.sha256"
+    wanted = hashlib.sha256((ROOT / "requirements.txt").read_bytes()).hexdigest()
+    created = not python.exists()
+    if created:
+        subprocess.run([sys.executable, "-m", "venv", str(data / "venv")], check=True)
+    if not created and stamp.is_file() and stamp.read_text() == wanted:
+        return False
+    subprocess.run([str(python), "-m", "pip", "install", "-r", str(ROOT / "requirements.txt")], check=True)
+    stamp.write_text(wanted)
+    return True
+
+
+def sync_idle_helper(data):
+    """The KDE idle helper, which only the two-host Linux coordinator runs."""
+    stamp = data / "idle-events.sha256"
+    sources = sorted((ROOT / "native").iterdir())
+    wanted = hashlib.sha256(b"\0".join(source.read_bytes() for source in sources)).hexdigest()
+    if (data / "idle-events").is_file() and stamp.is_file() and stamp.read_text() == wanted:
+        return False
+    subprocess.run(["cmake", "-S", str(ROOT / "native"), "-B", str(data / "build")], check=True)
+    subprocess.run(["cmake", "--build", str(data / "build")], check=True)
+    write_if_changed(data / "idle-events", (data / "build/idle-events").read_bytes(), 0o700)
+    stamp.write_text(wanted)
+    return True
+
+
+def install(cfg, kind, dry_run, update=False):
+    role, target, content = service_plan(cfg, kind)
     data = cfg.DATA_DIR
-    target, content = service_files(kind, data, cfg.CONFIG_FILE, Path.home())
     if dry_run:
-        print(json.dumps({"data": str(data), "service": str(target), "startsAnything": False}))
+        print(json.dumps({"data": str(data), "service": str(target), "role": role, "startsAnything": False}))
         return
-    if data.exists() or target.exists():
-        raise ValueError("Destination already exists. Refusing to overwrite an existing installation.")
+    if not update and (data.exists() or target.exists()):
+        raise ValueError("Destination already exists. Refusing to overwrite an existing installation; "
+                         "`install --update` updates one in place.")
     cfg.prepare_directories()
-    runtime = data / "runtime"
-    runtime.mkdir(mode=0o700)
-    for filename in RUNTIME_FILES:
-        shutil.copy2(ROOT / "runtime" / filename, runtime / filename)
-    subprocess.run([sys.executable, "-m", "venv", str(data / "venv")], check=True)
-    subprocess.run([str(data / "venv/bin/python"), "-m", "pip", "install", "-r", str(ROOT / "requirements.txt")], check=True)
-    if kind == "linux":
-        subprocess.run(["cmake", "-S", str(ROOT / "native"), "-B", str(data / "build")], check=True)
-        subprocess.run(["cmake", "--build", str(data / "build")], check=True)
-        shutil.copy2(data / "build/idle-events", data / "idle-events")
+    changed = []
+    if sync_runtime(data / "runtime"):
+        changed.append("runtime")
+    if sync_environment(data):
+        changed.append("environment")
+    if kind == "linux" and role == "coordinator" and not cfg.MULTIPARTICIPANT and sync_idle_helper(data):
+        changed.append("idle-helper")
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(content)
-    target.chmod(0o600)
+    if write_if_changed(target, content, 0o600):
+        changed.append("service")
+        if update and kind == "linux":
+            # The manager reads the new definition; nothing is started or restarted.
+            subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
+    if update:
+        print(json.dumps({"role": role, "data": str(data), "service": str(target),
+                          "changed": changed, "startsAnything": False}))
+        return
     print(f"Installed, NOT started. Service definition: {target}")
     print("Follow README setup: back up, preferences, control bridge, matching inventories, baselines, then start.")
+
+
+def service_state(kind, target):
+    """What the service manager says of the service; `unknown` where it cannot be asked."""
+    unknown = {"state": "unknown", "result": None, "exitStatus": None}
+    try:
+        if kind == "linux":
+            shown = subprocess.run(
+                ["systemctl", "--user", "show", target.name, "--property=ActiveState,Result,ExecMainStatus"],
+                text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30, check=False)
+            if shown.returncode != 0:
+                return unknown
+            fields = dict(line.split("=", 1) for line in shown.stdout.splitlines() if "=" in line)
+            status = fields.get("ExecMainStatus", "")
+            return {"state": fields.get("ActiveState") or "unknown", "result": fields.get("Result") or None,
+                    "exitStatus": int(status) if status.isdigit() else None}
+        shown = subprocess.run(["launchctl", "print", f"gui/{os.getuid()}/{target.stem}"],
+                               text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30, check=False)
+        if shown.returncode != 0:
+            return {"state": "inactive", "result": None, "exitStatus": None}
+        state = re.search(r"^\s*state = (.+)$", shown.stdout, re.MULTILINE)
+        status = re.search(r"^\s*last exit code = (\d+)", shown.stdout, re.MULTILINE)
+        return {"state": "active" if state and state.group(1).strip() == "running" else "inactive",
+                "result": None, "exitStatus": int(status.group(1)) if status else None}
+    except (OSError, subprocess.TimeoutExpired):
+        return unknown
+
+
+def daemon_runs_installed_runtime(cfg, installed):
+    """Whether the running daemon started from the runtime installed now; None when it cannot be told."""
+    try:
+        record = json.loads((cfg.STATE_DIR / "daemon.json").read_text())
+        os.kill(record["pid"], 0)
+        return record["runtimeDigest"] == cfg.runtime_digest(installed)
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def health(cfg, kind):
+    """What is wrong with this machine's installation, if anything. Reads only; changes nothing."""
+    problems = []
+    report = {"ok": False, "config": str(cfg.CONFIG_FILE), "role": None, "problems": problems, "readOnly": True}
+    try:
+        report["role"], target, content = service_plan(cfg, kind)
+        data = cfg.DATA_DIR
+    except cfg.ConfigError as error:
+        problems.append({"kind": "config", "detail": str(error)})
+        return report
+    installed = data / "runtime"
+    current = all((installed / name).is_file()
+                  and (installed / name).read_bytes() == (ROOT / "runtime" / name).read_bytes()
+                  for name in RUNTIME_FILES)
+    report["runtime"] = {"path": str(installed), "installed": installed.is_dir(), "current": current}
+    if not installed.is_dir():
+        problems.append({"kind": "not-installed", "detail": f"no runtime at {installed}: run `manage.py install --update`"})
+    elif not current:
+        problems.append({"kind": "runtime-outdated", "detail": f"{installed} differs from {ROOT / 'runtime'}: run `manage.py install --update`"})
+    definition = target.read_bytes() if target.is_file() else None
+    service = report["service"] = {"definition": str(target), "definitionCurrent": definition == content,
+                                   **service_state(kind, target)}
+    if definition is None:
+        problems.append({"kind": "service-not-installed", "detail": f"no service definition at {target}: run `manage.py install --update`"})
+    elif definition != content:
+        problems.append({"kind": "service-outdated", "detail": f"{target} differs from its template: run `manage.py install --update`"})
+    if service["state"] == "failed":
+        why = "configuration error" if service["exitStatus"] == CONFIG_EXIT_STATUS else f"result {service['result']}"
+        problems.append({"kind": "service-failed", "detail": f"{target.name} is failed ({why}, exit status {service['exitStatus']})"})
+    if service["state"] == "active" and installed.is_dir():
+        runs = daemon_runs_installed_runtime(cfg, installed)
+        report["daemon"] = {"runsInstalledRuntime": runs}
+        if runs is False:
+            problems.append({"kind": "restart-needed", "detail": f"the running daemon started before the runtime at {installed} was updated: restart {target.name} at a quiet moment"})
+    report["ok"] = not problems
+    return report
 
 
 def main():
@@ -115,9 +275,14 @@ def main():
     parser.add_argument("--platform", choices=["linux", "mac"], default="mac" if platform.system() == "Darwin" else "linux")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("init-config")
-    sub.add_parser("doctor")
+    doctor = sub.add_parser("doctor")
+    doctor.add_argument("--json", action="store_true",
+                        help="the installation's health for a program: role, runtime, service and problems; exit 0 only when ok")
     setup = sub.add_parser("install")
     setup.add_argument("--dry-run", action="store_true")
+    setup.add_argument("--update", action="store_true",
+                       help="install, or update an installation in place: runtime, Python environment and service "
+                            "definition. Baselines and state are untouched; nothing is started or restarted")
     inv = sub.add_parser("inventory")
     inv.add_argument("--out", required=True, type=Path)
     seed = sub.add_parser("baseline")
@@ -127,6 +292,14 @@ def main():
     sub.add_parser("reinstall-bridge")
     args = parser.parse_args()
     os.umask(0o077)
+    if args.command == "doctor" and args.json:
+        try:
+            report = health(load_config(args.config), args.platform)
+        except (ValueError, OSError) as error:  # The configuration file itself cannot be read.
+            report = {"ok": False, "config": os.environ.get("BROWSER_FOCUS_SYNC_CONFIG"), "role": None,
+                      "problems": [{"kind": "config", "detail": str(error)}], "readOnly": True}
+        print(json.dumps(report))
+        return 0 if report["ok"] else 1
     cfg = load_config(args.config)
     if args.command == "init-config":
         cfg.CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -142,7 +315,7 @@ def main():
             "nativeStructureSync": bool(cfg.get("sync", "allow_native_structure_sync", False)),
             "readOnly": True}))
     elif args.command == "install":
-        install(cfg, args.platform, args.dry_run)
+        install(cfg, args.platform, args.dry_run, args.update)
     elif args.command == "inventory":
         items = inventory(cfg, args.platform)
         with args.out.expanduser().open("x") as stream:
@@ -209,4 +382,4 @@ if __name__ == "__main__":
         sys.exit(main())
     except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
         print(f"Error: {error}", file=sys.stderr)
-        sys.exit(1)
+        sys.exit(CONFIG_EXIT_STATUS if type(error).__name__ in ("ConfigError", "TOMLDecodeError") else 1)

@@ -36,3 +36,14 @@ allow_restart = false
 # Structural changes use Zen's native Spaces engine; opt-in because native
 # conflict resolution can remove records. Tab open/close handoff works without it.
 allow_native_structure_sync = false
+# Protocol 2 (README, "Opt-in three-participant runtime"). The role of this host
+# comes from these keys; `runtime/entry.py role` prints it.
+# multiparticipant = true
+# participant_id = "this-host"        # default: the hostname
+# coordinator_id = "coordinator-host" # only on the coordinator host, naming itself
+# participants = ["coordinator-host", "this-host"] # on the coordinator or the relay
+# relay = true                        # a coordinator with no browser of its own
+
+# [service]
+# Variables the service needs besides its configuration file.
+# environment = { LANG = "C.UTF-8" }

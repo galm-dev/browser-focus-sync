@@ -604,7 +604,7 @@ class ParticipantCoordinator(Coordinator):
 
     async def exchange(self, message: dict) -> dict:
         participant = message.get("participantId")
-        allowed = set(cfg.PARTICIPANTS) - {"sirius"}
+        allowed = set(cfg.PARTICIPANTS) - {cfg.COORDINATOR_ID}
         if participant not in allowed or message.get("protocol") != 2:
             return {"ok": False, "error": "unknown participant or protocol"}
         if self.intent_file.exists():
@@ -686,7 +686,7 @@ class ParticipantCoordinator(Coordinator):
             self.control_held = False
             if not await asyncio.to_thread(linux_control.release):
                 return {"ok": False, "error": "control cleanup failed; intent retained"}
-        self.fanout("sirius", local.message())
+        self.fanout(cfg.COORDINATOR_ID, local.message())
         self.fanout(participant, {"closedTabIds": closed, "openedTabRecords": opened,
                                   "structureRecords": records, "deletedStructureIds": deleted})
         if hub_identity != self.linux_twilight_identity():
@@ -995,13 +995,13 @@ async def start_server(coordinator: Coordinator, path: Path) -> asyncio.Abstract
 
 
 async def main() -> None:
+    cfg.validate_participant_config()
+    if cfg.role() not in ("relay", "coordinator"):
+        raise cfg.ConfigError(
+            f"this configuration names the {cfg.role()} role: the coordinator runs where "
+            "sync.participant_id is sync.coordinator_id, or where sync.relay is true"
+        )
     cfg.prepare_directories()
-    if cfg.RELAY and not cfg.MULTIPARTICIPANT:
-        raise ValueError("sync.relay requires sync.multiparticipant = true")
-    if cfg.MULTIPARTICIPANT:
-        cfg.validate_participant_config()
-        if not cfg.RELAY and cfg.PARTICIPANT_ID != "sirius":
-            raise ValueError("only sirius runs the coordinator")
     if cfg.RELAY and len(sys.argv) >= 2:
         if len(sys.argv) != 3 or sys.argv[1] != "init-relay":
             raise ValueError("use no arguments or init-relay SNAPSHOT_FILE")

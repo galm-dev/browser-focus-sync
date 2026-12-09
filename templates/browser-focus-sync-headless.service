@@ -1,0 +1,21 @@
+# A role with no browser in this machine's graphical session: the relay, or a
+# participant that drives a Windows browser from WSL.
+# manage.py writes this from templates/; the role itself comes from the configuration.
+[Unit]
+Description=Browser focus sync
+# Five failed starts within five minutes end the unit in `failed` instead of looping.
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+UMask=0077
+@ENVIRONMENT@
+ExecStart=@PYTHON@ @ENTRY@
+Restart=on-failure
+RestartSec=5
+# 78 (EX_CONFIG): the configuration is wrong, and starting again cannot fix it.
+RestartPreventExitStatus=78
+
+[Install]
+WantedBy=default.target

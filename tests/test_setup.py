@@ -24,18 +24,48 @@ class SetupTests(unittest.TestCase):
 
     def test_mac_plist_uses_chosen_paths(self):
         home=Path('/Users/example user')
-        target,content=manage.service_files('mac',home/'Sync Data',home/'sync.toml',home)
+        target,content=manage.service_files('mac',home/'Sync & Data',home/'sync.toml',home,environment={'EXTRA':'a<b'})
         data=plistlib.loads(content)
-        self.assertEqual(data['ProgramArguments'][0],str(home/'Sync Data/venv/bin/python'))
-        self.assertEqual(data['EnvironmentVariables']['BROWSER_FOCUS_SYNC_CONFIG'],str(home/'sync.toml'))
+        self.assertEqual(data['ProgramArguments'][3:],[str(home/'Sync & Data/venv/bin/python'),str(home/'Sync & Data/runtime/entry.py')])
+        self.assertEqual(data['EnvironmentVariables'],{'BROWSER_FOCUS_SYNC_CONFIG':str(home/'sync.toml'),'EXTRA':'a<b'})
         self.assertIn('LaunchAgents',str(target))
+
+    def test_mac_service_is_not_started_again_after_a_configuration_error(self):
+        home=Path('/Users/example')
+        _,content=manage.service_files('mac',home/'data',home/'sync.toml',home)
+        data=plistlib.loads(content)
+        self.assertEqual(data['KeepAlive'],{'SuccessfulExit':False})
+        with tempfile.TemporaryDirectory() as directory:
+            for status,ends in ((78,0),(1,1),(0,0)):
+                program=Path(directory)/'program';program.write_text(f'#!/bin/sh\nexit {status}\n');program.chmod(0o700)
+                run=manage.subprocess.run([*data['ProgramArguments'][:3],str(program),'unused'])
+                self.assertEqual(run.returncode,ends)
 
     def test_systemd_paths_are_not_shell_fragments(self):
         _,content=manage.service_files('linux',Path('/home/example/Sync Data'),Path('/home/example/100%config.toml'),Path('/home/example'))
         text=content.decode()
         self.assertIn('100%%config.toml',text)
-        self.assertIn('"/home/example/Sync Data/venv/bin/python"',text)
+        self.assertIn('ExecStart="/home/example/Sync Data/venv/bin/python" "/home/example/Sync Data/runtime/entry.py"',text)
         self.assertIn('UMask=0077',text)
+
+    def test_systemd_service_stops_on_a_configuration_error_and_has_a_start_limit(self):
+        home=Path('/home/example')
+        for role,headless in (('participant',False),('relay',True),('participant',True)):
+            target,content=manage.service_files('linux',home/'data',home/'c.toml',home,role,headless,{'PATH':'/usr/bin:/mnt/c/Windows'})
+            text=content.decode()
+            self.assertIn('RestartPreventExitStatus=78',text)
+            self.assertIn('Restart=on-failure',text)
+            self.assertIn('StartLimitBurst=5',text)
+            self.assertIn('StartLimitIntervalSec=300',text)
+            self.assertIn('Environment="PATH=/usr/bin:/mnt/c/Windows"',text)
+            self.assertNotRegex(text,'@[A-Z]+@')
+            self.assertEqual('graphical-session.target' in text,not headless)
+            self.assertEqual(target.name,'browser-focus-sync-relay.service' if role=='relay' else 'browser-focus-sync.service')
+
+    def test_a_value_is_never_read_as_a_placeholder(self):
+        home=Path('/home/example')
+        _,content=manage.service_files('linux',home/'@ENTRY@',home/'c.toml',home)
+        self.assertIn('"/home/example/@ENTRY@/venv/bin/python"',content.decode())
 
     def test_config_requires_explicit_absolute_profile(self):
         with patch.object(cfg,'SETTINGS',{'linux':{'profile':'relative/profile'}}):
@@ -79,6 +109,88 @@ class SetupTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError,'already exists'):
                     manage.install(cfg,'linux',False)
                 run.assert_not_called()
+
+
+
+class UpdateTests(unittest.TestCase):
+    """install --update and doctor --json on a synthetic installation; nothing is started."""
+
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
+        self.root=Path(self.tmp.name)
+        settings={'sync':{'multiparticipant':True,'relay':True,'participants':['host-a','host-b']}}
+        self.state={'state':'inactive','result':None,'exitStatus':None}
+        for item in (patch.object(cfg,'SETTINGS',settings),patch.object(cfg,'RELAY',True),patch.object(cfg,'MULTIPARTICIPANT',True),
+                     patch.object(cfg,'PARTICIPANTS',('host-a','host-b')),patch.object(cfg,'_configured_participants',['host-a','host-b']),
+                     patch.object(cfg,'DATA_DIR',self.root/'data'),patch.object(cfg,'STATE_DIR',self.root/'state'),
+                     patch.object(manage.Path,'home',return_value=self.root/'home'),
+                     patch.object(manage,'service_state',side_effect=lambda kind,target:dict(self.state)),
+                     patch.object(manage.subprocess,'run',side_effect=self.fake_run)):
+            item.start();self.addCleanup(item.stop)
+        self.commands=[]
+
+    def fake_run(self,command,**options):
+        self.commands.append(command)
+        if command[1:3]==['-m','venv']:
+            python=Path(command[3])/'bin/python';python.parent.mkdir(parents=True);python.write_text('')
+        return manage.subprocess.CompletedProcess(command,0)
+
+    def update(self):
+        with patch('builtins.print') as printed:
+            manage.install(cfg,'linux',False,update=True)
+        return json.loads(printed.call_args.args[0])
+
+    def problems(self):
+        return [problem['kind'] for problem in manage.health(cfg,'linux')['problems']]
+
+    def test_update_installs_then_changes_nothing_and_never_starts_anything(self):
+        first=self.update()
+        self.assertEqual(first['changed'],['runtime','environment','service'])
+        self.assertEqual(first['role'],'relay')
+        self.assertTrue((self.root/'data/runtime/entry.py').is_file())
+        self.assertTrue((self.root/'home/.config/systemd/user/browser-focus-sync-relay.service').is_file())
+        self.assertEqual(self.update()['changed'],[])
+        self.assertFalse(any(word in command for command in self.commands for word in ('start','restart','enable','cmake')))
+
+    def test_update_keeps_what_the_installation_holds(self):
+        self.update()
+        baseline=self.root/'data/active-baseline.json';baseline.write_text('kept')
+        (self.root/'data/runtime/coordinator.py').write_text('older')
+        self.assertEqual(self.update()['changed'],['runtime'])
+        self.assertEqual(baseline.read_text(),'kept')
+
+    def test_doctor_names_each_problem_and_is_ok_without_one(self):
+        self.assertEqual(self.problems(),['not-installed','service-not-installed'])
+        self.update()
+        self.assertEqual(manage.health(cfg,'linux'),{**manage.health(cfg,'linux'),'ok':True,'role':'relay','problems':[]})
+        (self.root/'data/runtime/coordinator.py').write_text('older')
+        self.assertEqual(self.problems(),['runtime-outdated'])
+        self.update()
+        service=self.root/'home/.config/systemd/user/browser-focus-sync-relay.service';service.write_text('older')
+        self.assertEqual(self.problems(),['service-outdated'])
+        self.update()
+        self.state={'state':'failed','result':'exit-code','exitStatus':78}
+        report=manage.health(cfg,'linux')
+        self.assertEqual([problem['kind'] for problem in report['problems']],['service-failed'])
+        self.assertIn('configuration error',report['problems'][0]['detail'])
+
+    def test_doctor_says_when_the_running_daemon_predates_the_installed_runtime(self):
+        self.update()
+        self.state={'state':'active','result':'success','exitStatus':0}
+        (self.root/'state').mkdir(exist_ok=True)
+        record=self.root/'state/daemon.json'
+        record.write_text(json.dumps({'pid':manage.os.getpid(),'runtimeDigest':cfg.runtime_digest(self.root/'data/runtime')}))
+        self.assertEqual(self.problems(),[])
+        record.write_text(json.dumps({'pid':manage.os.getpid(),'runtimeDigest':'older'}))
+        self.assertEqual(self.problems(),['restart-needed'])
+        record.unlink()
+        self.assertIsNone(manage.health(cfg,'linux')['daemon']['runsInstalledRuntime'])
+
+    def test_doctor_reports_a_wrong_configuration_instead_of_failing(self):
+        with patch.object(cfg,'PARTICIPANTS',()):
+            report=manage.health(cfg,'linux')
+        self.assertFalse(report['ok'])
+        self.assertEqual([problem['kind'] for problem in report['problems']],['config'])
 
 
 if __name__=='__main__':unittest.main()
