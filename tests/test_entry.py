@@ -75,9 +75,13 @@ class EntryPoint(unittest.TestCase):
                              text=True, capture_output=True, timeout=60,
                              env={**os.environ, "BROWSER_FOCUS_SYNC_CONFIG": str(config)})
         self.assertEqual((run.returncode, run.stdout), (0, "relay\n"), run.stderr)
-        # Each start writes its environment, some interpreters more than once: started in one, continued in the other.
-        self.assertEqual(list(dict.fromkeys(probe.read_text().splitlines())),
-                         [str(data / "venv"), os.path.realpath(data / "venvs/older")])
+        # Each start writes its environment, some interpreters more than once, and some through the link:
+        # started in the current one, continued in the one the folder names, under that one's own path.
+        started_in = list(dict.fromkeys(probe.read_text().splitlines()))
+        older = os.path.realpath(data / "venvs/older")
+        self.assertEqual([os.path.realpath(prefix) for prefix in started_in],
+                         [os.path.realpath(data / "venvs/current"), older])
+        self.assertEqual(started_in[-1], older)
 
 
 if __name__ == "__main__":
