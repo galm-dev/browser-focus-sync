@@ -7,35 +7,49 @@ import sys
 import tomllib
 from pathlib import Path
 
+
+class ConfigError(ValueError):
+    """This machine's configuration is wrong: starting again cannot fix it."""
+
+
+# EX_CONFIG. entry.py exits with it, and the service definitions do not restart it.
+CONFIG_EXIT_STATUS = 78
+
 CONFIG_FILE = Path(os.environ.get(
     "BROWSER_FOCUS_SYNC_CONFIG",
     str(Path.home() / ".config/browser-focus-sync/config.toml"),
 )).expanduser()
 if CONFIG_FILE.exists():
     with CONFIG_FILE.open("rb") as stream:
-        SETTINGS = tomllib.load(stream)
+        try:
+            SETTINGS = tomllib.load(stream)
+        except tomllib.TOMLDecodeError as error:
+            raise ConfigError(f"{CONFIG_FILE} is not valid TOML: {error}") from error
 else:
     SETTINGS = {}
 
 
 def get(section: str, key: str, default=None):
-    return SETTINGS.get(section, {}).get(key, default)
+    table = SETTINGS.get(section, {})
+    if not isinstance(table, dict):
+        raise ConfigError(f"[{section}] must be a table in {CONFIG_FILE}")
+    return table.get(key, default)
 
 
 def path(section: str, key: str, default=None) -> Path:
     value = get(section, key, default)
     if not isinstance(value, str) or not value:
-        raise ValueError(f"Set [{section}] {key} in {CONFIG_FILE}")
+        raise ConfigError(f"Set [{section}] {key} in {CONFIG_FILE}")
     result = Path(value).expanduser()
     if not result.is_absolute():
-        raise ValueError(f"[{section}] {key} must be absolute (or start with ~)")
+        raise ConfigError(f"[{section}] {key} must be absolute (or start with ~)")
     return result
 
 
 def profile(platform: str) -> Path:
     result = path(platform, "profile")
     if not (result / "zen-sessions.jsonlz4").is_file():
-        raise ValueError(f"[{platform}] profile has no Zen session file: {result}")
+        raise ConfigError(f"[{platform}] profile has no Zen session file: {result}")
     return result
 
 
@@ -79,14 +93,14 @@ def prepare_directories() -> None:
     os.umask(0o077)
     for directory in (DATA_DIR, STATE_DIR):
         if directory in (Path.home(), Path('/')):
-            raise ValueError("Use a dedicated private state directory, not a home or filesystem root")
+            raise ConfigError("Use a dedicated private state directory, not a home or filesystem root")
         if directory.is_symlink():
-            raise ValueError(f"Refusing symlinked state directory: {directory}")
+            raise ConfigError(f"Refusing symlinked state directory: {directory}")
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         directory.chmod(0o700)
         metadata = directory.stat()
         if metadata.st_uid != os.getuid() or metadata.st_mode & 0o077:
-            raise ValueError(
+            raise ConfigError(
                 f"State directory is not private after chmod 0700: {directory} "
                 "(on WSL2 /mnt/<drive>, set [automount] options=\"metadata\" in /etc/wsl.conf)"
             )
@@ -96,14 +110,15 @@ def prepare_directories() -> None:
 MULTIPARTICIPANT = bool(get("sync", "multiparticipant", False))
 RELAY = bool(get("sync", "relay", False))
 PARTICIPANT_ID = get("sync", "participant_id", socket.gethostname())
-DEFAULT_PARTICIPANTS = ("polaris", "sirius", "workstation", "proto-sirius", "sirius-b")
+# The participant that runs the browser-owning coordinator of protocol 2. A relay
+# deployment has none: every host with a browser is a participant there.
+COORDINATOR_ID = get("sync", "coordinator_id", None)
 _configured_participants = get("sync", "participants", None)
 PARTICIPANTS = (
     tuple(_configured_participants)
     if isinstance(_configured_participants, list)
-    and _configured_participants
     and all(isinstance(item, str) and item for item in _configured_participants)
-    else DEFAULT_PARTICIPANTS
+    else ()
 )
 
 
@@ -118,7 +133,7 @@ def wsl_to_windows_path(value: Path | str) -> str:
     """Translate a WSL /mnt/<drive>/... path to a Windows <DRIVE>:\\... path."""
     parts = Path(value).expanduser().parts
     if len(parts) < 3 or parts[0] != "/" or parts[1] != "mnt" or len(parts[2]) != 1 or not parts[2].isalpha():
-        raise ValueError(f"Path must be under /mnt/<drive> for Windows browser access: {value}")
+        raise ConfigError(f"Path must be under /mnt/<drive> for Windows browser access: {value}")
     drive = parts[2].upper()
     tail = "\\".join(parts[3:])
     return f"{drive}:\\{tail}" if tail else f"{drive}:\\"
@@ -134,11 +149,39 @@ def windows_to_wsl_path(value: str) -> Path | None:
     return Path(f"/mnt/{drive}") / tail
 
 
+def role() -> str:
+    """The one role this configuration names: relay, coordinator, participant or agent.
+
+    relay and coordinator run coordinator.py; participant and agent run mac_agent.py.
+    """
+    if RELAY:
+        return "relay"
+    if MULTIPARTICIPANT:
+        return "coordinator" if PARTICIPANT_ID == COORDINATOR_ID else "participant"
+    return "coordinator" if participant_platform() == "linux" else "agent"
+
+
 def validate_participant_config() -> None:
-    if not RELAY and PARTICIPANT_ID not in PARTICIPANTS:
-        raise ValueError("sync.participant_id must be one of " + ", ".join(PARTICIPANTS))
+    if RELAY and not MULTIPARTICIPANT:
+        raise ConfigError("sync.relay requires sync.multiparticipant = true")
+    if not MULTIPARTICIPANT:
+        return
+    if not isinstance(PARTICIPANT_ID, str) or not PARTICIPANT_ID:
+        raise ConfigError("sync.participant_id must be a non-empty string")
+    if COORDINATOR_ID is not None and (not isinstance(COORDINATOR_ID, str) or not COORDINATOR_ID):
+        raise ConfigError("sync.coordinator_id must be a non-empty string")
+    if _configured_participants is not None and not PARTICIPANTS:
+        raise ConfigError("sync.participants must be a non-empty list of participant ids")
     if get("sync", "allow_native_structure_sync", False):
-        raise ValueError("multiparticipant requires native Spaces Sync disabled")
+        raise ConfigError("multiparticipant requires native Spaces Sync disabled")
+    named = role()
+    if named in ("relay", "coordinator") and not PARTICIPANTS:
+        raise ConfigError(f"Set [sync] participants in {CONFIG_FILE}: the {named} accepts only the ids it lists")
+    if named != "relay" and PARTICIPANTS and PARTICIPANT_ID not in PARTICIPANTS:
+        raise ConfigError("sync.participant_id must be one of " + ", ".join(PARTICIPANTS))
+    if named == "coordinator" and get("mac", "linux_host"):
+        raise ConfigError("sync.coordinator_id names this host, which also sets [mac] linux_host: "
+                          "the coordinator host reaches no other coordinator")
 
 
 def lock_profile_daemon(platform: str):

@@ -14,17 +14,62 @@ import bfs_config
 
 
 class ParticipantConfig(unittest.TestCase):
+    def load(self, config, text, hostname='host-a'):
+        config.write_text(text)
+        with patch.dict(os.environ, {'BROWSER_FOCUS_SYNC_CONFIG': str(config)}), \
+                patch('socket.gethostname', return_value=hostname):
+            return runpy.run_path(bfs_config.__file__)
+
     def test_hostname_default_and_explicit_identity(self):
         with tempfile.TemporaryDirectory() as directory:
             config = Path(directory) / 'config.toml'
-            with patch.dict(os.environ, {'BROWSER_FOCUS_SYNC_CONFIG': str(config)}), \
-                    patch('socket.gethostname', return_value='proto-sirius'):
-                loaded = runpy.run_path(bfs_config.__file__)
-                self.assertEqual(loaded['PARTICIPANT_ID'], 'proto-sirius')
+            loaded = self.load(config, '[sync]\nmultiparticipant=true\n', hostname='host-b')
+            self.assertEqual(loaded['PARTICIPANT_ID'], 'host-b')
+            loaded['validate_participant_config']()
+            loaded = self.load(config, '[sync]\nparticipant_id="host-c"\n')
+            self.assertEqual(loaded['PARTICIPANT_ID'], 'host-c')
+
+    def test_no_participant_is_known_unless_the_configuration_lists_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            loaded = self.load(Path(directory) / 'config.toml', '[sync]\nmultiparticipant=true\n')
+            self.assertEqual(loaded['PARTICIPANTS'], ())
+            self.assertIsNone(loaded['COORDINATOR_ID'])
+
+    def test_the_role_comes_from_the_configuration(self):
+        cases = {
+            '[sync]\nmultiparticipant=true\nrelay=true\nparticipants=["host-a","host-b"]\n': 'relay',
+            '[sync]\nmultiparticipant=true\ncoordinator_id="host-a"\nparticipants=["host-a","host-b"]\n': 'coordinator',
+            '[sync]\nmultiparticipant=true\ncoordinator_id="host-b"\n': 'participant',
+            '[sync]\nmultiparticipant=true\n': 'participant',
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            for text, role in cases.items():
+                loaded = self.load(Path(directory) / 'config.toml', text)
                 loaded['validate_participant_config']()
-                config.write_text('[sync]\nparticipant_id="workstation"\n')
-                loaded = runpy.run_path(bfs_config.__file__)
-                self.assertEqual(loaded['PARTICIPANT_ID'], 'workstation')
+                self.assertEqual(loaded['role'](), role, text)
+            two_hosts = self.load(Path(directory) / 'config.toml', '')
+            for platform, role in (('linux', 'coordinator'), ('darwin', 'agent')):
+                with patch('sys.platform', platform):
+                    self.assertEqual(two_hosts['role'](), role)
+
+    def test_a_wrong_configuration_is_refused_as_a_configuration_error(self):
+        cases = {
+            '[sync]\nrelay=true\n': 'sync.relay requires',
+            '[sync]\nmultiparticipant=true\nrelay=true\n': 'participants',
+            '[sync]\nmultiparticipant=true\ncoordinator_id="host-a"\n': 'participants',
+            '[sync]\nmultiparticipant=true\nparticipants=["host-b"]\n': 'must be one of host-b',
+            '[sync]\nmultiparticipant=true\nparticipants=[]\n': 'non-empty list',
+            '[sync]\nmultiparticipant=true\nallow_native_structure_sync=true\n': 'native Spaces Sync',
+            '[sync]\nmultiparticipant=true\ncoordinator_id="host-a"\nparticipants=["host-a"]\n'
+            '[mac]\nlinux_host="other"\n': 'reaches no other coordinator',
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            for text, message in cases.items():
+                loaded = self.load(Path(directory) / 'config.toml', text)
+                with self.assertRaisesRegex(loaded['ConfigError'], message, msg=text):
+                    loaded['validate_participant_config']()
+            with self.assertRaisesRegex(ValueError, 'not valid TOML'):
+                self.load(Path(directory) / 'config.toml', '[sync\n')
 
 
 class Participants(unittest.IsolatedAsyncioTestCase):
@@ -33,7 +78,9 @@ class Participants(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.tmp.cleanup)
         root = Path(self.tmp.name)
         self.patches = [patch.object(c, 'STATE_DIR', root),
-                        patch.object(c, 'STATE_FILE', root / 'state.json')]
+                        patch.object(c, 'STATE_FILE', root / 'state.json'),
+                        patch.object(c.cfg, 'PARTICIPANTS', ('polaris', 'sirius', 'workstation', 'proto-sirius')),
+                        patch.object(c.cfg, 'COORDINATOR_ID', 'sirius')]
         for item in self.patches:
             item.start()
             self.addCleanup(item.stop)
@@ -363,9 +410,10 @@ class RelayCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
-        patcher = patch.object(c, 'STATE_DIR', self.root)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        for patcher in (patch.object(c, 'STATE_DIR', self.root),
+                        patch.object(c.cfg, 'PARTICIPANTS', ('polaris', 'sirius', 'sirius-b'))):
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.snapshot = self.root / 'snapshot.json'
         self.snapshot.write_text(json.dumps({'tabIds': ['t'], 'records': {'f': ['folder', 'd']}}))
         self.relay = c.RelayCoordinator()

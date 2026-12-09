@@ -82,23 +82,95 @@ custom config location, prefix `remote_ctl` with
 ```
 
 Installation copies **only an allowlist of source files**, creates a separate
-venv, builds the Linux idle helper, and writes a user-service definition. It
-**does not start services, restart browsers, modify browser preferences or create
-baselines**. It refuses existing installation/service destinations. For an
-existing personal deployment, keep it running until you schedule a separate
-migration; the `install` command is not an in-place updater.
+venv, builds the Linux idle helper where the role needs it, and writes a
+user-service definition from `templates/`. It **does not start services, restart
+browsers, modify browser preferences or create baselines**. Plain `install`
+refuses existing installation/service destinations.
 
-An existing deployment can instead run the pinned `runtime/` sources from its
-existing Python environment. Set `[paths] data_dir` and `state_dir` to its
-current state directories, and set `socket_path` to its existing coordinator
-socket. Preserve its baselines and browser profile. Stop both old agents before
-changing their service definitions; restart them with the new configuration and
-verify a test handoff in both directions. Never seed a fresh baseline during an
-in-place migration.
+### Update an installation in place
+
+```sh
+.venv/bin/python manage.py install --update
+.venv/bin/python manage.py doctor --json
+```
+
+`install --update` installs when nothing is there, and otherwise brings an
+existing installation to this checkout: the runtime files, the venv's pinned
+requirements and the service definition, each rewritten only when it differs.
+It prints one JSON line with what `changed`. Baselines, state and the browser
+profile are never touched, and **nothing is started, stopped or restarted**.
+Each runtime version is written whole in a folder of its own under
+`<data_dir>/runtimes`, and `<data_dir>/runtime` is a link to the current one.
+Each set of pinned requirements has a Python environment of its own under
+`<data_dir>/venvs`, `<data_dir>/venv` is a link to the current one, and a
+runtime folder names the environment it was installed with. A daemon runs its
+helper scripts from the folder it started in, with that folder's environment,
+so a running daemon stays on its version, packages included, until you restart
+its service, at a moment when no handoff is in flight. A change to
+`requirements.txt` is a version too. Earlier versions stay in `runtimes` and
+`venvs`; remove them once no daemon runs from them. A plain `runtime` or `venv`
+folder left by an install from before versions is moved beside them, but not
+while its service runs from it: the update refuses and asks you to stop the
+service first.
+
+`doctor --json` prints one JSON object for a program to read and exits 0 only
+when `ok` is true. It reads only. Each entry of `problems` has a `kind`:
+
+| `kind` | What it means |
+|---|---|
+| `config` | The configuration is wrong; `detail` says what |
+| `not-installed`, `service-not-installed` | Nothing installed for this configuration yet |
+| `runtime-outdated`, `service-outdated` | The installation differs from this checkout |
+| `service-failed` | The service manager gave up on the service; under launchd, the job is down after a failing exit |
+| `service-stopped` | The service is set to start with the session (enabled under systemd, loaded under launchd), that session is up, and the service is not running. A unit of the graphical session is not reported while nobody is logged in to one |
+| `restart-needed` | The running daemon started before the installed runtime was updated, or left no record of the runtime it started from |
+
+For an existing deployment, set `[paths] data_dir` and `state_dir` to its
+current state directories, and `socket_path` to its existing coordinator
+socket, then run `install --update`. Preserve its baselines and browser
+profile. Stop the old agents before removing their service definitions; start
+the new services and verify a test handoff in both directions. Never seed a
+fresh baseline during an in-place migration.
 
 An interrupted install may leave a partial destination. Inspect it and move it
 aside (rather than blindly deleting it) before retrying. Keep runtime data out
 of the Git checkout.
+
+### One service, whose role comes from the configuration
+
+Every service definition starts `runtime/entry.py`, which picks the daemon from
+this machine's configuration, so a service and its configuration cannot name
+different roles. `entry.py role` prints the role and starts nothing.
+
+| Configuration | Role | Daemon |
+|---|---|---|
+| `sync.relay = true` | `relay` | `coordinator.py`, with no browser |
+| `sync.multiparticipant = true` and `sync.participant_id` equals `sync.coordinator_id` | `coordinator` | `coordinator.py` |
+| `sync.multiparticipant = true` otherwise | `participant` | `mac_agent.py` |
+| Neither, on Linux | `coordinator` | `coordinator.py` (two hosts) |
+| Neither, on macOS | `agent` | `mac_agent.py` (two hosts) |
+
+A configuration error (an unreadable file, a missing or relative path, a role
+the keys contradict) exits **78** (`EX_CONFIG`). The systemd units carry
+`RestartPreventExitStatus=78`, so such a unit ends `failed` at once instead of
+restarting, and `StartLimitBurst=5` within `StartLimitIntervalSec=300`, so a
+start that keeps failing for another reason also ends `failed`, after five
+tries. Fix the cause, then `systemctl --user restart` the unit. launchd has no
+equivalent of either: its definition ends a 78 as a successful exit, which
+`KeepAlive` does not start again, and retries any other failure every ten
+seconds.
+
+The relay's unit is `browser-focus-sync-relay.service` (label
+`io.github.browser-focus-sync-relay`), so one host may run the relay and a
+participant, each with its own configuration file. A relay, and a participant
+that drives a Windows browser from WSL, are wanted by `default.target`; a role
+with a browser on the machine belongs to the graphical session. Variables the
+service needs beyond its configuration file go in the configuration:
+
+```toml
+[service]
+environment = { PATH = "/usr/bin:/bin:/mnt/c/Windows/System32" }
+```
 
 ## Prepare the browsers
 
@@ -283,11 +355,15 @@ cmake --build build
 ```
 
 Tests use synthetic data and mocks; CI never opens real browsers or contacts your
-SSH hosts. The extracted source's real-machine tests are not equivalent to
+SSH hosts. `python3 tests/service_restart.py` is opt-in: it proves on this
+machine's systemd user manager, under throwaway unit names, that a configuration
+error ends the unit `failed` without a restart and that a failing start stops at
+its limit. The extracted source's real-machine tests are not equivalent to
 cross-version end-to-end coverage of this new configurable distribution.
 
 Source layout: `runtime/` agents and Zen adapter, `native/` KDE idle helper,
-`manage.py` explicit setup, `tests/` safety regressions. No personal profile,
+`templates/` service definitions, `manage.py` explicit setup, `tests/` safety
+regressions. No personal profile,
 session, cookie, hostname, backup, credential or historical one-off recovery
 script is part of this repository.
 
@@ -311,6 +387,18 @@ multiparticipant = true
 participant_id = "sirius" # polaris or workstation on the corresponding host
 allow_native_structure_sync = false
 ```
+
+No host name is built in. The coordinator host also names itself and lists
+every id it accepts, itself included:
+
+```toml
+coordinator_id = "sirius"
+participants = ["sirius", "polaris", "workstation"]
+```
+
+A host whose `participant_id` is not `coordinator_id` is a participant. With a
+relay (`relay = true` and `participants` on the relay's own configuration),
+no host sets `coordinator_id`: every host with a browser is a participant.
 
 Keep `services.sync.engine.spaces = false` in all browsers. Each host retains its
 own private data/state directories and explicit local profile/executable section:
@@ -403,6 +491,8 @@ profile = "/absolute/private/sirius-profile"
 [sync]
 multiparticipant = true
 participant_id = "sirius"
+coordinator_id = "sirius"
+participants = ["sirius", "polaris", "workstation"]
 allow_native_structure_sync = false
 ```
 
@@ -443,12 +533,14 @@ umask 077
 # ONLY for a host with NO baseline/state: explicitly create its first baseline.
 "$BFS_PYTHON" "$BFS_SOURCE/runtime/mac_agent.py" initialize /private/peer-snapshot.json
 
-# Sirius only (service ExecStart):
+# Sirius only (what its service starts through entry.py):
 "$BFS_PYTHON" "$BFS_SOURCE/runtime/coordinator.py"
 # Then once on each remote, before starting its service:
 "$BFS_PYTHON" "$BFS_SOURCE/runtime/mac_agent.py" enroll
-# Polaris and workstation only (their separate service ExecStart):
+# Polaris and workstation only (what their services start through entry.py):
 "$BFS_PYTHON" "$BFS_SOURCE/runtime/mac_agent.py"
+# Every host's service ExecStart is the same; the configuration names the role:
+"$BFS_PYTHON" "$BFS_SOURCE/runtime/entry.py"
 ```
 
 `snapshot` inspects live IDs/digests using the existing lease. `initialize`

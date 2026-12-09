@@ -1146,7 +1146,7 @@ def participant_cycle(*, enroll: bool = False, replacing: bool = False) -> bool:
 
 def participant_initialize() -> int:
     """Explicit aligned initialization; never replace an existing baseline."""
-    hub = cfg.PARTICIPANT_ID == "sirius" and not cfg.get("mac", "linux_host")
+    hub = cfg.PARTICIPANT_ID == cfg.COORDINATOR_ID
     destination = BASE / "linux-active-baseline.json" if hub else ACTIVE_BASELINE
     if sys.argv[1] == "initialize":
         if len(sys.argv) != 3:
@@ -1223,8 +1223,8 @@ def participant_main() -> int:
                          live_tab_ids=linux_control.live_tab_ids)
     if sys.argv[1:2] in (["snapshot"], ["initialize"]):
         return participant_initialize()
-    if cfg.PARTICIPANT_ID == "sirius" and not cfg.get("mac", "linux_host"):
-        raise ValueError("sirius runs coordinator.py only")
+    if cfg.PARTICIPANT_ID == cfg.COORDINATOR_ID:
+        raise cfg.ConfigError("sync.coordinator_id names this host: it runs coordinator.py only")
     if sys.argv[1:] in (["enroll"], ["reenroll"]):
         return 0 if participant_cycle(enroll=True, replacing=sys.argv[1] == "reenroll") else 1
     while True:

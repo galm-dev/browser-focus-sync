@@ -15,4 +15,5 @@ current data. Make destructive behavior explicit and back up first.
 
 The public repository is separate from any personal installed deployment. A
 source edit must not silently deploy itself, start services, or manipulate a
-contributor's browser. Migration/update tooling is future work.
+contributor's browser. `manage.py install --update` updates an installation
+only when someone runs it, and starts or restarts nothing.

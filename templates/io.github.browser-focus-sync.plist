@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- manage.py writes this from templates/; the role itself comes from the configuration. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>@LABEL@</string>
+  <key>ProgramArguments</key>
+  <array>
+    <!-- launchd has no RestartPreventExitStatus: 78 (EX_CONFIG) ends as a successful
+         exit, which KeepAlive below does not start again. -->
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>"$0" "$1"; status=$?; [ "$status" -eq 78 ] &amp;&amp; exit 0; exit "$status"</string>
+    <string>@PYTHON@</string>
+    <string>@ENTRY@</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+@ENVIRONMENT@
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <!-- A start that keeps failing is tried again every ten seconds at most. -->
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+  <key>StandardOutPath</key>
+  <string>@LOG@</string>
+  <key>StandardErrorPath</key>
+  <string>@LOG@</string>
+</dict>
+</plist>
