@@ -7,8 +7,10 @@ import json
 import os
 import platform
 import re
+import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from xml.sax.saxutils import escape as xml_escape
 
@@ -128,11 +130,43 @@ def write_if_changed(target, content, mode):
     return True
 
 
-def sync_runtime(runtime):
-    runtime.mkdir(mode=0o700, exist_ok=True)
-    changed = [name for name in RUNTIME_FILES
-               if write_if_changed(runtime / name, (ROOT / "runtime" / name).read_bytes(), 0o600)]
-    return bool(changed)
+def runtime_is_whole(runtime):
+    return all((runtime / name).is_file()
+               and (runtime / name).read_bytes() == (ROOT / "runtime" / name).read_bytes()
+               for name in RUNTIME_FILES)
+
+
+def sync_runtime(data):
+    """Point data/runtime at this checkout's runtime, written whole in a folder of its own.
+
+    A daemon runs its helper scripts from the folder it started in, on every
+    cycle. Each version keeps its own folder under data/runtimes, so a running
+    daemon stays on one version, whole, until it is restarted.
+    """
+    digest = hashlib.sha256()
+    for name in RUNTIME_FILES:
+        digest.update(name.encode() + b"\0" + (ROOT / "runtime" / name).read_bytes() + b"\0")
+    wanted = Path("runtimes") / digest.hexdigest()[:16]
+    link = data / "runtime"
+    if link.is_symlink() and Path(os.readlink(link)) == wanted and runtime_is_whole(link):
+        return False
+    version = data / wanted
+    if not runtime_is_whole(version):
+        staging = version.with_name(version.name + ".tmp")
+        shutil.rmtree(staging, ignore_errors=True)
+        staging.mkdir(parents=True, mode=0o700)
+        for name in RUNTIME_FILES:
+            write_if_changed(staging / name, (ROOT / "runtime" / name).read_bytes(), 0o600)
+        shutil.rmtree(version, ignore_errors=True)
+        staging.rename(version)
+    if link.exists() and not link.is_symlink():
+        # A plain folder written by an install before versions; kept beside them.
+        link.rename(data / "runtimes" / f"before-versions-{time.time_ns()}")
+    temporary = data / "runtime.tmp"
+    temporary.unlink(missing_ok=True)
+    temporary.symlink_to(wanted)
+    temporary.replace(link)
+    return True
 
 
 def sync_environment(data):
@@ -175,7 +209,7 @@ def install(cfg, kind, dry_run, update=False):
                          "`install --update` updates one in place.")
     cfg.prepare_directories()
     changed = []
-    if sync_runtime(data / "runtime"):
+    if sync_runtime(data):
         changed.append("runtime")
     if sync_environment(data):
         changed.append("environment")
@@ -226,7 +260,7 @@ def daemon_runs_installed_runtime(cfg, installed):
     try:
         record = json.loads((cfg.STATE_DIR / "daemon.json").read_text())
         os.kill(record["pid"], 0)
-        return record["runtimeDigest"] == cfg.runtime_digest(installed)
+        return record["runtimeDigest"] == cfg.runtime_digest(installed.resolve())
     except (OSError, ValueError, KeyError, TypeError):
         return None
 
@@ -242,9 +276,7 @@ def health(cfg, kind):
         problems.append({"kind": "config", "detail": str(error)})
         return report
     installed = data / "runtime"
-    current = all((installed / name).is_file()
-                  and (installed / name).read_bytes() == (ROOT / "runtime" / name).read_bytes()
-                  for name in RUNTIME_FILES)
+    current = runtime_is_whole(installed)
     report["runtime"] = {"path": str(installed), "installed": installed.is_dir(), "current": current}
     if not installed.is_dir():
         problems.append({"kind": "not-installed", "detail": f"no runtime at {installed}: run `manage.py install --update`"})

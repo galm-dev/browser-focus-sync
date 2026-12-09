@@ -98,9 +98,13 @@ refuses existing installation/service destinations.
 existing installation to this checkout: the runtime files, the venv's pinned
 requirements and the service definition, each rewritten only when it differs.
 It prints one JSON line with what `changed`. Baselines, state and the browser
-profile are never touched, and **nothing is started, stopped or restarted**: a
-running daemon keeps the code it started with until you restart its service,
-at a moment when no handoff is in flight.
+profile are never touched, and **nothing is started, stopped or restarted**.
+Each runtime version is written whole in a folder of its own under
+`<data_dir>/runtimes`, and `<data_dir>/runtime` is a link to the current one.
+A daemon runs its helper scripts from the folder it started in, so a running
+daemon stays on its version until you restart its service, at a moment when no
+handoff is in flight. Earlier versions stay in `runtimes`; remove them once no
+daemon runs from them.
 
 `doctor --json` prints one JSON object for a program to read and exits 0 only
 when `ok` is true. It reads only. Each entry of `problems` has a `kind`:

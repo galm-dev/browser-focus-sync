@@ -155,9 +155,29 @@ class UpdateTests(unittest.TestCase):
     def test_update_keeps_what_the_installation_holds(self):
         self.update()
         baseline=self.root/'data/active-baseline.json';baseline.write_text('kept')
-        (self.root/'data/runtime/coordinator.py').write_text('older')
+        (self.root/'data/runtime/coordinator.py').write_text('damaged')
         self.assertEqual(self.update()['changed'],['runtime'])
         self.assertEqual(baseline.read_text(),'kept')
+        self.assertTrue(manage.runtime_is_whole(self.root/'data/runtime'))
+
+    def test_update_leaves_the_version_a_running_daemon_started_in_whole(self):
+        self.update()
+        link=self.root/'data/runtime'
+        older=self.root/'data/runtimes/older';older.mkdir()
+        (older/'sync_now.py').write_text('older helper')
+        link.unlink();link.symlink_to('runtimes/older')
+        self.assertEqual(self.update()['changed'],['runtime'])
+        self.assertEqual((older/'sync_now.py').read_text(),'older helper')
+        self.assertNotEqual(link.resolve(),older)
+        self.assertTrue(manage.runtime_is_whole(link))
+
+    def test_update_takes_over_a_runtime_folder_written_before_versions(self):
+        plain=self.root/'data/runtime';plain.mkdir(parents=True)
+        (plain/'coordinator.py').write_text('before versions')
+        self.assertIn('runtime',self.update()['changed'])
+        self.assertTrue(plain.is_symlink())
+        kept=[folder for folder in (self.root/'data/runtimes').iterdir() if folder.name.startswith('before-versions-')]
+        self.assertEqual((kept[0]/'coordinator.py').read_text(),'before versions')
 
     def test_doctor_names_each_problem_and_is_ok_without_one(self):
         self.assertEqual(self.problems(),['not-installed','service-not-installed'])

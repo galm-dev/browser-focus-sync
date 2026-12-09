@@ -11,6 +11,11 @@ from __future__ import annotations
 import json
 import os
 import sys
+from pathlib import Path
+
+# The installed runtime is reached through a link that an update points at a newer
+# version: import everything from the version this daemon started in.
+sys.path[0] = str(Path(__file__).resolve().parent)
 
 USAGE = "usage: entry.py [role]"
 CONFIG_EXIT_STATUS = 78
