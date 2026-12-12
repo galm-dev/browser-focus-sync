@@ -164,6 +164,17 @@ class Participants(unittest.IsolatedAsyncioTestCase):
         self.assertTrue((await self.ack('polaris', 'one'))['ok'])
         self.assertTrue((await self.ack('polaris', 'one'))['ok'])
 
+    async def test_hub_status_reports_the_commit_without_changing_state(self):
+        before = copy.deepcopy(self.hub.replicas)
+        status = await self.call('polaris', 'participant-status')
+        self.assertEqual(status, {'ok': True, 'last': None, 'awaitingAck': False,
+                                  'tabIds': ['t'], 'records': {'f': ['folder', 'd']}})
+        self.assertEqual(self.hub.replicas, before)
+        self.assertTrue((await self.exchange('polaris', 'one'))['ok'])
+        status = await self.call('polaris', 'participant-status')
+        self.assertEqual((status['last'], status['awaitingAck']), ('one', True))
+        self.hub.apply_mac_changes.assert_not_awaited()
+
     async def test_identity_change_and_unobserved_closures_rejected(self):
         self.assertFalse((await self.exchange('polaris', 'one', closedTabIds=['unknown']))['ok'])
         self.assertFalse((await self.call('polaris', requestId='two', sameBrowser=False, closedTabIds=['t']))['ok'])
@@ -500,12 +511,193 @@ class RelayCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.relay.replicas['polaris']['records'], first_records)
         self.assertEqual(self.relay.read_relay_baseline()['records'], first_records)
 
+    async def test_relay_status_is_read_only(self):
+        persisted = (self.root / 'participants.json').read_text()
+        status = await self.call('polaris', 'participant-status')
+        self.assertEqual(status, {'ok': True, 'last': None, 'awaitingAck': False,
+                                  'tabIds': ['t'], 'records': {'f': ['folder', 'd']}})
+        self.assertEqual((self.root / 'participants.json').read_text(), persisted)
+        self.assertFalse((await self.call('sirius', 'participant-status'))['ok'])
+        self.assertTrue((await self.exchange('polaris', 'p1'))['ok'])
+        self.assertEqual((await self.call('polaris', 'participant-status'))['awaitingAck'], True)
+        self.assertTrue((await self.ack('polaris', 'p1'))['ok'])
+        status = await self.call('polaris', 'participant-status')
+        self.assertEqual((status['last'], status['awaitingAck']), ('p1', False))
+
     async def test_relay_without_multiparticipant_is_rejected(self):
         with patch.object(c.cfg, 'RELAY', True), \
              patch.object(c.cfg, 'MULTIPARTICIPANT', False), \
              patch.object(c.cfg, 'prepare_directories'):
             with self.assertRaisesRegex(ValueError, 'multiparticipant'):
                 await c.main()
+
+
+class PendingAcrossBrowserRestart(unittest.TestCase):
+    """A participant whose browser restarted with an exchange still pending, against a real relay."""
+
+    def setUp(self):
+        import mac_agent as m
+        self.m = m
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        relay_state = self.root / 'relay'
+        relay_state.mkdir()
+        self.baseline = self.root / 'active-baseline.json'
+        self.pending = self.root / 'participant-pending.json'
+        self.identity = 'browser-before'
+        self.live = {'t'}
+        self.fingerprint = 'steady'
+        self.transport = 'online'
+        self.sent = []
+        for item in (patch.object(c, 'STATE_DIR', relay_state),
+                     patch.object(c.cfg, 'PARTICIPANTS', ('workstation',)),
+                     patch.object(c.cfg, 'PARTICIPANT_ID', 'workstation')):
+            item.start()
+            self.addCleanup(item.stop)
+        snapshot = self.root / 'snapshot.json'
+        snapshot.write_text(json.dumps({'tabIds': ['t'], 'records': {'f': ['folder', 'd']}}))
+        self.relay = c.RelayCoordinator()
+        self.relay.init_relay_baseline(snapshot)
+        self.assertTrue(self.deliver({'protocol': 2, 'participantId': 'workstation', 'event': 'participant-enroll',
+                                      'tabIds': ['t'], 'records': {'f': ['folder', 'd']}})['ok'])
+        self.baseline.write_text(json.dumps({'identity': 'browser-before', 'tabIds': ['t'],
+                                             'records': {'f': ['folder', 'd']}, 'fingerprint': 'steady'}))
+        def changes(baseline, *, same_browser, skip_ids):
+            return [], [], {'f': ['folder', 'd']}
+        replacements = dict(BASE=self.root, ACTIVE_BASELINE=self.baseline,
+                            ensure_control=lambda: True, release_control=lambda: True,
+                            twilight_identity=lambda: self.identity, twilight_profile=lambda: self.root,
+                            fingerprint=lambda profile: self.fingerprint, tab_ids=lambda profile: set(self.live),
+                            structure_hash=lambda profile: 'hash', live_tab_ids=lambda: set(self.live),
+                            export_tab_records=lambda ids: [{'id': x} for x in sorted(ids)],
+                            structure_changes=changes, participant_rpc=self.rpc)
+        for name, value in replacements.items():
+            item = patch.object(m, name, value)
+            item.start()
+            self.addCleanup(item.stop)
+
+    def deliver(self, message):
+        return asyncio.run(self.relay.participant_event(copy.deepcopy(message)))
+
+    def rpc(self, message):
+        self.sent.append(message)
+        if self.transport == 'request-lost':
+            return None
+        response = self.deliver(message)
+        return None if self.transport == 'reply-lost' else response
+
+    def pending_before_restart(self):
+        self.assertTrue(self.m.participant_cycle())
+        self.transport = 'request-lost'
+        self.assertFalse(self.m.participant_cycle())
+        self.transport = 'online'
+        self.identity = 'browser-after-restart'
+        self.sent.clear()
+        return json.loads(self.pending.read_text())
+
+    def assert_stays_blocked(self, pending):
+        replicas = copy.deepcopy(self.relay.replicas)
+        for _ in range(2):
+            self.assertFalse(self.m.participant_cycle())
+        self.assertEqual(json.loads(self.pending.read_text()), pending)
+        self.assertEqual(self.relay.replicas, replicas)
+        self.assertNotIn('participant-exchange', [message['event'] for message in self.sent])
+
+    def test_empty_exchange_the_relay_never_committed_is_rebuilt_under_the_new_browser(self):
+        pending = self.pending_before_restart()
+        self.assertTrue(self.m.participant_cycle())
+        self.assertFalse(self.pending.exists())
+        exchange = [message for message in self.sent if message['event'] == 'participant-exchange']
+        self.assertEqual(len(exchange), 1)
+        self.assertNotEqual(exchange[0]['requestId'], pending['message']['requestId'])
+        self.assertFalse(exchange[0]['sameBrowser'])
+        self.assertEqual(exchange[0]['closedTabIds'], [])
+        self.assertEqual(json.loads(self.baseline.read_text())['identity'], 'browser-after-restart')
+        peer = self.relay.replicas['workstation']
+        self.assertEqual((peer['last'], peer['acked'], peer['tabIds']), (exchange[0]['requestId'], True, ['t']))
+        self.assertTrue(self.m.participant_cycle())
+
+    def test_exchange_the_relay_committed_but_whose_reply_was_lost_stays_pending(self):
+        self.assertTrue(self.m.participant_cycle())
+        self.transport = 'reply-lost'
+        self.assertFalse(self.m.participant_cycle())
+        pending = json.loads(self.pending.read_text())
+        self.assertEqual(self.relay.replicas['workstation']['last'], pending['message']['requestId'])
+        self.transport = 'online'
+        self.identity = 'browser-after-restart'
+        self.sent.clear()
+        self.assert_stays_blocked(pending)
+
+    def test_pending_exchange_carrying_a_change_is_kept_without_asking_the_relay(self):
+        self.assertTrue(self.m.participant_cycle())
+        self.transport = 'request-lost'
+        self.live = {'t', 'opened-offline'}
+        self.fingerprint = 'edited'
+        self.assertFalse(self.m.participant_cycle())
+        pending = json.loads(self.pending.read_text())
+        self.assertEqual(pending['message']['openedTabRecords'], [{'id': 'opened-offline'}])
+        self.transport = 'online'
+        self.identity = 'browser-after-restart'
+        self.sent.clear()
+        self.assert_stays_blocked(pending)
+        self.assertEqual(self.sent, [])
+
+    def test_pending_change_matching_the_baseline_inventory_is_still_kept(self):
+        pending = self.pending_before_restart()
+        pending['message']['structureRecords'] = [{'id': 'f', 'value': 'edited-offline'}]
+        self.pending.write_text(json.dumps(pending))
+        self.assert_stays_blocked(pending)
+        self.assertEqual(self.sent, [])
+
+    def test_same_browser_retries_the_exact_request_without_asking_status(self):
+        pending = self.pending_before_restart()
+        self.identity = 'browser-before'
+        self.assertTrue(self.m.participant_cycle())
+        self.assertEqual([message['event'] for message in self.sent], ['participant-exchange', 'participant-ack'])
+        self.assertEqual(self.sent[0], pending['message'])
+
+    def test_relay_holding_another_inventory_keeps_the_exchange_pending(self):
+        pending = self.pending_before_restart()
+        self.relay.replicas['workstation']['records'] = {'f': ['folder', 'other']}
+        self.assert_stays_blocked(pending)
+
+    def test_local_baseline_differing_from_the_pending_exchange_keeps_it(self):
+        pending = self.pending_before_restart()
+        baseline = json.loads(self.baseline.read_text())
+        baseline['tabIds'] = ['t', 'u']
+        self.baseline.write_text(json.dumps(baseline))
+        self.assert_stays_blocked(pending)
+        self.assertEqual(self.sent, [])
+
+    def test_relay_without_the_status_query_keeps_the_exchange_pending(self):
+        pending = self.pending_before_restart()
+        def old_relay(message):
+            self.sent.append(message)
+            if message['event'] == 'participant-status':
+                return {'ok': False, 'error': 'invalid exchange'}
+            return self.deliver(message)
+        with patch.object(self.m, 'participant_rpc', old_relay):
+            self.assert_stays_blocked(pending)
+
+    def test_unreachable_relay_keeps_the_exchange_pending(self):
+        pending = self.pending_before_restart()
+        self.transport = 'request-lost'
+        self.assert_stays_blocked(pending)
+
+    def test_pending_acknowledgement_is_never_dropped(self):
+        self.assertTrue(self.m.participant_cycle())
+        def ack_lost(message):
+            self.sent.append(message)
+            return None if message['event'] == 'participant-ack' else self.deliver(message)
+        with patch.object(self.m, 'participant_rpc', ack_lost):
+            self.assertFalse(self.m.participant_cycle())
+        pending = json.loads(self.pending.read_text())
+        self.assertIn('ack', pending)
+        self.identity = 'browser-after-restart'
+        self.sent.clear()
+        self.assert_stays_blocked(pending)
+        self.assertEqual(self.sent, [])
 
 
 class WindowsWslControlTests(unittest.TestCase):
