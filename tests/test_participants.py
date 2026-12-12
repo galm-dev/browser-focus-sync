@@ -643,6 +643,20 @@ class PendingAcrossBrowserRestart(unittest.TestCase):
         self.assert_stays_blocked(pending)
         self.assertEqual(self.sent, [])
 
+    def test_pending_change_matching_the_baseline_inventory_is_still_kept(self):
+        pending = self.pending_before_restart()
+        pending['message']['structureRecords'] = [{'id': 'f', 'value': 'edited-offline'}]
+        self.pending.write_text(json.dumps(pending))
+        self.assert_stays_blocked(pending)
+        self.assertEqual(self.sent, [])
+
+    def test_same_browser_retries_the_exact_request_without_asking_status(self):
+        pending = self.pending_before_restart()
+        self.identity = 'browser-before'
+        self.assertTrue(self.m.participant_cycle())
+        self.assertEqual([message['event'] for message in self.sent], ['participant-exchange', 'participant-ack'])
+        self.assertEqual(self.sent[0], pending['message'])
+
     def test_relay_holding_another_inventory_keeps_the_exchange_pending(self):
         pending = self.pending_before_restart()
         self.relay.replicas['workstation']['records'] = {'f': ['folder', 'other']}
