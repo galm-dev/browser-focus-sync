@@ -573,6 +573,12 @@ class Coordinator:
         }
 
 
+def peer_status(peer: dict) -> dict:
+    """Read-only view of what the hub committed for one participant."""
+    return {"ok": True, "last": peer["last"], "awaitingAck": bool(peer["reply"]) and not peer.get("acked"),
+            "tabIds": sorted(peer["tabIds"]), "records": peer["records"]}
+
+
 class ParticipantCoordinator(Coordinator):
     """One serialized browser writer, durable fanout and explicit peer ACKs."""
 
@@ -638,6 +644,8 @@ class ParticipantCoordinator(Coordinator):
             return {"ok": True}
         if peer is None:
             return {"ok": False, "error": "explicit enrollment required"}
+        if event == "participant-status":
+            return peer_status(peer)
         if event == "participant-ack":
             if peer["reply"] is None or message.get("requestId") != peer["last"]:
                 return {"ok": False, "error": "stale ACK"}
@@ -825,6 +833,8 @@ class RelayCoordinator:
             return {"ok": True}
         if peer is None:
             return {"ok": False, "error": "explicit enrollment required"}
+        if event == "participant-status":
+            return peer_status(peer)
         if event == "participant-ack":
             if peer["reply"] is None or message.get("requestId") != peer["last"]:
                 return {"ok": False, "error": "stale ACK"}

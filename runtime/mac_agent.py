@@ -1005,6 +1005,26 @@ def participant_rpc(message: dict) -> dict | None:
     return parse(result)
 
 
+def never_committed_noop(pending: dict) -> bool:
+    """True only for an unacknowledged exchange that carries no change, matches the
+    local baseline, and that the hub proves it never committed, holding that same
+    inventory. Such a request can be rebuilt under the current browser identity."""
+    message = pending["message"]
+    if "ack" in pending or any(message.get(key) for key in (
+        "closedTabIds", "openedTabRecords", "structureRecords", "deletedStructureIds", "nativeSyncRequired"
+    )):
+        return False
+    baseline = json.loads(ACTIVE_BASELINE.read_text())
+    inventory = {"tabIds": sorted(pending["tabIds"]), "records": pending["records"]}
+    if ({"tabIds": sorted(baseline["tabIds"]), "records": baseline.get("records")} != inventory
+            or message.get("baselineRecords") != pending["records"]):
+        return False
+    status = participant_rpc({"protocol": 2, "participantId": cfg.PARTICIPANT_ID, "event": "participant-status"})
+    return bool(status and status.get("ok") is True and status.get("awaitingAck") is False
+                and status.get("last") != message["requestId"]
+                and {"tabIds": status.get("tabIds"), "records": status.get("records")} == inventory)
+
+
 def participant_cycle(*, enroll: bool = False, replacing: bool = False) -> bool:
     """Export before receiving, keep a durable retry until baseline and ACK commit."""
     pending_file = BASE / "participant-pending.json"
@@ -1013,9 +1033,12 @@ def participant_cycle(*, enroll: bool = False, replacing: bool = False) -> bool:
         raise RuntimeError("uncertain receive: reconcile intent and baselines offline")
     if enroll and pending_file.exists():
         return False
-    if pending_file.exists():
-        pending = json.loads(pending_file.read_text())
-    else:
+    pending = json.loads(pending_file.read_text()) if pending_file.exists() else None
+    if pending is not None and pending["identity"] != twilight_identity() and never_committed_noop(pending):
+        print("participant: dropped an empty exchange the hub never committed", flush=True)
+        pending_file.unlink()
+        pending = None
+    if pending is None:
         baseline = json.loads(ACTIVE_BASELINE.read_text())
         base_records = structure.valid_digests(baseline.get("records"))
         if base_records is None:

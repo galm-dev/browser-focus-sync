@@ -453,7 +453,13 @@ apply (loaded tabs are not navigated; updates do not resurrect absent records;
 nonempty folders/Spaces may be retained). This is not a CRDT or history sync.
 
 Failures do not acknowledge a transfer. `participant-pending.json` retains the
-exact exported request or pending ACK across agent restarts. Before applying,
+exact exported request or pending ACK across agent restarts. A pending request
+built under a browser process that has since restarted blocks the agent, with
+one exception: when that request carries no change and no ACK, matches the local
+baseline, and the hub's read-only `participant-status` reply shows it never
+committed it, awaits no ACK and holds that same inventory, the agent drops it and
+exports anew under the restarted browser, without inferred deletions. A hub
+without `participant-status` keeps the request blocked. Before applying,
 Sirius writes `participant-apply-intent.json`; an agent receiving changes writes
 `participant-receive-intent.json`. A failed/partial apply, baseline persistence
 failure or crash in that interval blocks further inference. **Do not delete an
