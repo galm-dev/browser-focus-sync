@@ -277,12 +277,11 @@ def twilight_identity() -> str | None:
 
 
 def twilight_profile() -> Path:
-    return cfg.profile("mac")
+    return cfg.profile_dir("mac")
 
 
 def tab_ids(profile: Path) -> set[str]:
-    payload = (profile / "zen-sessions.jsonlz4").read_bytes()
-    data = json.loads(lz4.block.decompress(payload[8:]))
+    data = structure.read_session(profile)
     if cfg.MULTIPARTICIPANT:
         return structure.shared_tab_ids(data)
     return {tab["zenSyncId"] for tab in data.get("tabs", []) if tab.get("zenSyncId")}
@@ -296,10 +295,9 @@ def fingerprint(profile: Path) -> str | None:
 
 
 def structure_hash(profile: Path) -> str:
-    payload = (profile / "zen-sessions.jsonlz4").read_bytes()
-    data = json.loads(lz4.block.decompress(payload[8:]))
-    structure = {key: data.get(key, []) for key in ("spaces", "folders", "groups", "splitViewData")}
-    encoded = json.dumps(structure, sort_keys=True, separators=(",", ":")).encode()
+    data = structure.read_session(profile)
+    structure_data = {key: data.get(key, []) for key in ("spaces", "folders", "groups", "splitViewData")}
+    encoded = json.dumps(structure_data, sort_keys=True, separators=(",", ":")).encode()
     return hashlib.sha256(encoded).hexdigest()
 
 
@@ -512,25 +510,31 @@ def ensure_control() -> bool:
     return restart_twilight_with_control() and take_lease()
 
 
-ADOPTION_FAILED: set[str] = set()
+ADOPTION_RETRY_SECONDS = 30.0
+ADOPTION_FAILED: dict[str, float] = {}
 
 
 def adopt_startup_listener() -> None:
-    """Twilight restarting itself (an update, about:restart) inherits MOZ_MARIONETTE and
-    MOZ_REMOTE_ALLOW_SYSTEM_ACCESS from the process the agent opened with control, so it
-    comes back with Marionette on and no bridge. Install the bridge and turn Marionette
+    """Twilight restarting itself (an update, about:restart) or starting with autoconfig
+    comes up with Marionette on and no bridge. Install the bridge and turn Marionette
     off right away, as the Linux launcher's bootstrap does, instead of leaving
     navigator.webdriver on until the next handoff needs control."""
     if LEASE.held or not marionette_ready() or bridge_ready():
         return
     identity = twilight_identity()
-    if identity is None or identity in ADOPTION_FAILED:
+    if identity is None:
+        return
+    now = time.monotonic()
+    last_failed = ADOPTION_FAILED.get(identity)
+    if last_failed is not None and now - last_failed < ADOPTION_RETRY_SECONDS:
         return
     request_control(True)
     if install_bridge() and release_control():
+        ADOPTION_FAILED.pop(identity, None)
         print(f"Control bridge installed in place for Twilight {identity}", flush=True)
         return
-    ADOPTION_FAILED.add(identity)
+    request_control(False)
+    ADOPTION_FAILED[identity] = now
     notify_bridge_missing("Marionette is listening but the control bridge could not be installed")
 
 
@@ -600,17 +604,21 @@ def save_active_baseline(
 ) -> bool:
     identity = twilight_identity()
     ids = tab_ids_override
-    if ids is None:
-        ids = live_tab_ids() if live else tab_ids(twilight_profile())
-    if identity is None or ids is None:
+    try:
+        if ids is None:
+            ids = live_tab_ids() if live else tab_ids(twilight_profile())
+        if identity is None or ids is None:
+            return False
+        if records is None:
+            records = active_baseline_records()
+        current_structure_hash = structure_hash(twilight_profile())
+    except (OSError, ValueError):
         return False
-    if records is None:
-        records = active_baseline_records()
     temporary = ACTIVE_BASELINE.with_suffix(".tmp")
     temporary.write_text(json.dumps({
         "identity": identity,
         "tabIds": sorted(ids),
-        "structureHash": structure_hash(twilight_profile()),
+        "structureHash": current_structure_hash,
         "records": records,
         "fingerprint": stored_fingerprint,
         "handoffId": handoff_id,
@@ -1048,7 +1056,13 @@ def participant_cycle(*, enroll: bool = False, replacing: bool = False) -> bool:
         snapshot_fingerprint = fingerprint(profile)
         unchanged = (not enroll and same_browser and snapshot_fingerprint is not None
                      and snapshot_fingerprint == baseline.get("fingerprint"))
-        current = tab_ids(profile) if unchanged else None
+        if unchanged:
+            try:
+                current = tab_ids(profile)
+            except (OSError, ValueError):
+                current = None
+        else:
+            current = None
         unchanged = unchanged and current == set(baseline["tabIds"])
         if unchanged:
             tabs, records, deleted, observed = [], [], [], base_records
@@ -1222,12 +1236,12 @@ def participant_main() -> int:
     platform = cfg.participant_platform()
     if platform == "windows":
         cfg.wsl_to_windows_path(BASE)
-        cfg.wsl_to_windows_path(cfg.profile("windows"))
+        cfg.wsl_to_windows_path(cfg.profile_dir("windows"))
     profile_lock = cfg.lock_profile_daemon(platform)
     import fcntl
     daemon_lock = (BASE / "participant-daemon.lock").open("a")
     fcntl.flock(daemon_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    adopt_windows = None
+    adopt_platform = None
     if platform == "windows":
         import windows_control
         globals().update(ensure_control=windows_control.acquire,
@@ -1235,7 +1249,7 @@ def participant_main() -> int:
                          twilight_identity=windows_control.twilight_identity,
                          twilight_profile=windows_control.profile_path,
                          live_tab_ids=windows_control.live_tab_ids)
-        adopt_windows = windows_control.adopt_startup_listener
+        adopt_platform = windows_control.adopt_startup_listener
     elif platform == "linux":
         import linux_control
         # Reuse exactly the Linux bridge/lease and profile adapter.
@@ -1244,6 +1258,7 @@ def participant_main() -> int:
                          twilight_identity=linux_control.twilight_identity,
                          twilight_profile=linux_control.profile_path,
                          live_tab_ids=linux_control.live_tab_ids)
+        adopt_platform = linux_control.adopt_startup_listener
     if sys.argv[1:2] in (["snapshot"], ["initialize"]):
         return participant_initialize()
     if cfg.PARTICIPANT_ID == cfg.COORDINATOR_ID:
@@ -1254,8 +1269,8 @@ def participant_main() -> int:
         if platform == "mac":
             handle_reopen_request()
             adopt_startup_listener()
-        elif adopt_windows is not None:
-            adopt_windows()
+        elif adopt_platform is not None:
+            adopt_platform()
         participant_cycle()
         time.sleep(IDLE_PROBE_SECONDS)
 
