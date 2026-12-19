@@ -88,13 +88,12 @@ class SnapshotCleanupTests(unittest.TestCase):
                     p.stop()
         return ok, snap
 
-    def test_successful_restart_creates_one_snapshot_removes_it_and_preserves_older(self):
-        for _ in range(2):
-            ok, snap = self.run_restart()
-            self.assertTrue(ok)
-            self.assertEqual(snap.call_count, 1)
-            self.assertEqual([p.name for p in self.backups.iterdir()], ["1000000000"])
-            self.assertEqual((self.preexisting / "marker.txt").read_text(), "keep-existing")
+    def test_successful_restart_keeps_only_the_latest_verified_snapshot(self):
+        ok, snap = self.run_restart()
+        self.assertTrue(ok)
+        self.assertEqual(snap.call_count, 1)
+        self.assertEqual([p.name for p in self.backups.iterdir()], ["2000000001"])
+        self.assertFalse(self.preexisting.exists())
 
     def test_failed_initial_quit_creates_no_snapshot(self):
         ok, snap = self.run_restart(quit_twilight=False)

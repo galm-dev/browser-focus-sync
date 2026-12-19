@@ -443,7 +443,12 @@ def restart_twilight_with_control() -> bool:
                         RESTART_BLOCKED.unlink(missing_ok=True)
                         if selected and not reselect_tab(selected):
                             print("Could not reselect the tab selected before restart", flush=True)
-                        shutil.rmtree(backup, ignore_errors=True)
+                        # Tab ids and the bridge do not prove spaces/folders/splits
+                        # survived, so keep this verified snapshot as the single
+                        # rollback copy and drop only the older ones.
+                        for old in backup.parent.iterdir():
+                            if old != backup:
+                                shutil.rmtree(old, ignore_errors=True)
                         print(f"Temporary Twilight control ready: {len(live_tabs)} tabs", flush=True)
                         return True
                     failure = "Twilight control bridge installation failed"
