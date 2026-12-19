@@ -234,9 +234,9 @@ class ControlTests(unittest.TestCase):
         error = bridge_client.BridgeError("bridge_unavailable", "missing")
         with patch.object(lc, "marionette_ready", return_value=False), \
                 patch.object(lc.LEASE, "acquire", side_effect=error), \
-                patch.object(lc, "start_twilight") as start, patch("builtins.print"):
+                patch.object(lc, "run") as run_cmd, patch("builtins.print"):
             self.assertFalse(lc.acquire())
-        start.assert_not_called()
+        run_cmd.assert_not_called()
 
     def test_linux_release_turns_off_even_an_inherited_listener(self):
         with patch.object(lc, "marionette_ready", return_value=True), \
