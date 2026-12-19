@@ -40,9 +40,9 @@ class InspectChannelTests(unittest.TestCase):
 
 class RestartVerdictTests(unittest.TestCase):
     def restart(self,**patches):
-        defaults=dict(twilight_profile=Path('/profile'),snapshot_session=Path('/backup'),quit_twilight=True,tab_ids={'a','b'},open_twilight=True,live_tab_ids=None,install_bridge=True,request_control=None,restore_session=None)
-        defaults.update(patches)
         with tempfile.TemporaryDirectory() as tmp,patch.object(m,'RESTART_BLOCKED',Path(tmp)/'restart-blocked'),patch.object(m,'time'),patch('builtins.print') as log:
+            defaults=dict(twilight_profile=Path(tmp)/'profile',snapshot_session=Path(tmp)/'backup',quit_twilight=True,tab_ids={'a','b'},open_twilight=True,live_tab_ids=None,install_bridge=True,request_control=None,restore_session=None)
+            defaults.update(patches)
             mocks=[patch.object(m,name,return_value=value) for name,value in defaults.items()]
             for p in mocks: p.start()
             try:

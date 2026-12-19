@@ -25,11 +25,11 @@ class ReselectTests(unittest.TestCase):
             self.assertEqual(m.selected_tab_id(profile), "r")
     def test_restart_puts_the_user_back_on_their_tab(self):
         # Seen on 08/10: after the restart at 19:24 Zen sat on its empty tab, a blank page.
-        names = dict(twilight_profile=Path('/profile'), snapshot_session=Path('/backup'), quit_twilight=True,
-                     tab_ids={'a'}, selected_tab_id='a', open_twilight=True, live_tab_ids={'a'},
-                     install_bridge=True, request_control=None)
         with tempfile.TemporaryDirectory() as tmp, patch.object(m, 'RESTART_BLOCKED', Path(tmp) / 'blocked'), \
                 patch.object(m, 'reselect_tab', return_value=True) as reselect, patch('builtins.print'):
+            names = dict(twilight_profile=Path(tmp) / 'profile', snapshot_session=Path(tmp) / 'backup',
+                         quit_twilight=True, tab_ids={'a'}, selected_tab_id='a', open_twilight=True,
+                         live_tab_ids={'a'}, install_bridge=True, request_control=None)
             mocks = [patch.object(m, n, return_value=v) for n, v in names.items()]
             for p in mocks: p.start()
             try:
@@ -88,12 +88,13 @@ class SnapshotCleanupTests(unittest.TestCase):
                     p.stop()
         return ok, snap
 
-    def test_successful_restart_keeps_only_the_latest_verified_snapshot(self):
-        ok, snap = self.run_restart()
-        self.assertTrue(ok)
-        self.assertEqual(snap.call_count, 1)
-        self.assertEqual([p.name for p in self.backups.iterdir()], ["2000000001"])
-        self.assertFalse(self.preexisting.exists())
+    def test_successful_restart_creates_one_snapshot_removes_it_and_preserves_older(self):
+        for _ in range(2):
+            ok, snap = self.run_restart()
+            self.assertTrue(ok)
+            self.assertEqual(snap.call_count, 1)
+            self.assertEqual([p.name for p in self.backups.iterdir()], ["1000000000"])
+            self.assertEqual((self.preexisting / "marker.txt").read_text(), "keep-existing")
 
     def test_failed_initial_quit_creates_no_snapshot(self):
         ok, snap = self.run_restart(quit_twilight=False)
