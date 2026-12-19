@@ -761,3 +761,301 @@ class WindowsWslControlTests(unittest.TestCase):
             r'"C:\Program Files\Zen Twilight\zen.exe" --profile "C:\Temp\other-profile"',
             configured,
         ))
+
+
+class OfflineQueueBatchingTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.hub_state = self.root / 'hub'
+        self.relay_state = self.root / 'relay'
+        self.hub_state.mkdir()
+        self.relay_state.mkdir()
+
+    def _make_hub(self):
+        hub = c.ParticipantCoordinator()
+        hub.read_linux_baseline = lambda: {'tabIds': ['t'], 'records': {'f': ['folder', 'd']}}
+        hub.linux_twilight_identity = lambda: 'hub-process'
+        local_delta = c.Outgoing()
+        local_delta.tab_ids = {'t'}
+        local_delta.records = {'f': ['folder', 'd']}
+        hub.linux_outgoing = AsyncMock(return_value=local_delta)
+        hub.apply_mac_changes = AsyncMock(return_value={'ok': True})
+        hub.save_linux_active_baseline = AsyncMock(return_value=True)
+        return hub
+
+    def _make_relay(self):
+        snapshot = self.root / 'relay-snapshot.json'
+        snapshot.write_text(json.dumps({'tabIds': ['t'], 'records': {'f': ['folder', 'd']}}))
+        relay = c.RelayCoordinator()
+        relay.init_relay_baseline(snapshot)
+        return relay
+
+    async def _run_batch_drain_scenario(self, mode: str):
+        state_dir = self.hub_state if mode == 'hub' else self.relay_state
+        with patch.object(c, 'STATE_DIR', state_dir), \
+                patch.object(c, 'STATE_FILE', state_dir / 'state.json'), \
+                patch.object(c.cfg, 'PARTICIPANTS', ('polaris', 'sirius', 'workstation')), \
+                patch.object(c.cfg, 'COORDINATOR_ID', 'sirius'):
+            coord = self._make_hub() if mode == 'hub' else self._make_relay()
+            for name in ('polaris', 'workstation'):
+                res = await coord.participant_event({
+                    'protocol': 2, 'participantId': name, 'event': 'participant-enroll',
+                    'tabIds': ['t'], 'records': {'f': ['folder', 'd']},
+                })
+                self.assertTrue(res['ok'])
+
+            # Workstation queues 5 batches while polaris is offline (~600 bytes each).
+            for i in range(5):
+                rec = {'id': f'w{i}', 'payload': 'x' * 450}
+                ex = await coord.participant_event({
+                    'protocol': 2, 'participantId': 'workstation', 'event': 'participant-exchange',
+                    'requestId': f'ws-{i}', 'sameBrowser': True, 'openedTabRecords': [rec],
+                })
+                self.assertTrue(ex['ok'])
+                peer_ws = coord.replicas['workstation']
+                ack = await coord.participant_event({
+                    'protocol': 2, 'participantId': 'workstation', 'event': 'participant-ack',
+                    'requestId': f'ws-{i}', 'tabIds': peer_ws['tabIds'], 'baselineRecords': peer_ws['records'],
+                })
+                self.assertTrue(ack['ok'])
+
+            budget = 1400  # fits at most 2 deliveries per reply, forcing 3 batches
+            with patch.object(c.cfg, 'MAX_MESSAGE_BYTES', budget):
+                req1 = {
+                    'protocol': 2, 'participantId': 'polaris', 'event': 'participant-exchange',
+                    'requestId': 'p-1', 'sameBrowser': True, 'openedTabRecords': [{'id': 'p0'}],
+                }
+                reply1 = await coord.participant_event(req1)
+                self.assertTrue(reply1['ok'], reply1)
+                self.assertLessEqual(c.wire_json_size(reply1), budget)
+                self.assertEqual(reply1['count'], len(reply1['deliveries']))
+                self.assertGreater(reply1['count'], 0)
+                self.assertLess(reply1['count'], 5)
+                self.assertTrue(reply1['hasMore'])
+
+                # Idempotent retry of p-1 before ACK (even after a concurrent fanout + restart).
+                ws_mid = await coord.participant_event({
+                    'protocol': 2, 'participantId': 'workstation', 'event': 'participant-exchange',
+                    'requestId': 'ws-mid', 'sameBrowser': True, 'openedTabRecords': [{'id': 'w-mid', 'payload': 'm' * 450}],
+                })
+                self.assertTrue(ws_mid['ok'])
+                restarted = self._make_hub() if mode == 'hub' else c.RelayCoordinator()
+                replay1 = await restarted.participant_event(req1)
+                self.assertEqual(replay1, reply1)
+                if mode == 'hub':
+                    self.assertEqual(coord.apply_mac_changes.await_count, 7)  # 5 ws + p-1 + ws-mid
+                    restarted.apply_mac_changes.assert_not_awaited()
+
+                # ACK batch 1 (and duplicate ACK) removes only batch 1's prefix.
+                peer_p = restarted.replicas['polaris']
+                received_ids = [d['openedTabRecords'][0]['id'] for d in reply1['deliveries']]
+                self.assertEqual(set(peer_p['tabIds']), {'t', 'p0', *received_ids})
+                ack1 = {
+                    'protocol': 2, 'participantId': 'polaris', 'event': 'participant-ack',
+                    'requestId': 'p-1', 'tabIds': peer_p['tabIds'], 'baselineRecords': peer_p['records'],
+                }
+                self.assertTrue((await restarted.participant_event(ack1))['ok'])
+                queue_after_ack1 = copy.deepcopy(restarted.replicas['polaris']['queue'])
+                self.assertTrue((await restarted.participant_event(ack1))['ok'])
+                self.assertEqual(restarted.replicas['polaris']['queue'], queue_after_ack1)
+                self.assertGreater(len(queue_after_ack1), 0)
+
+                # Drain remaining batches until converged.
+                step = 2
+                while True:
+                    req = {
+                        'protocol': 2, 'participantId': 'polaris', 'event': 'participant-exchange',
+                        'requestId': f'p-{step}', 'sameBrowser': True,
+                    }
+                    rep = await restarted.participant_event(req)
+                    self.assertTrue(rep['ok'], rep)
+                    self.assertLessEqual(c.wire_json_size(rep), budget)
+                    for d in rep['deliveries']:
+                        for tab in d['openedTabRecords']:
+                            received_ids.append(tab['id'])
+                    peer_p = restarted.replicas['polaris']
+                    ack = await restarted.participant_event({
+                        'protocol': 2, 'participantId': 'polaris', 'event': 'participant-ack',
+                        'requestId': f'p-{step}', 'tabIds': peer_p['tabIds'], 'baselineRecords': peer_p['records'],
+                    })
+                    self.assertTrue(ack['ok'])
+                    if not rep['hasMore']:
+                        break
+                    step += 1
+
+                self.assertEqual(received_ids, ['w0', 'w1', 'w2', 'w3', 'w4', 'w-mid'])
+                self.assertEqual(restarted.replicas['polaris']['queue'], [])
+                self.assertEqual(
+                    set(restarted.replicas['polaris']['tabIds']),
+                    {'t', 'p0', 'w0', 'w1', 'w2', 'w3', 'w4', 'w-mid'},
+                )
+
+    async def test_hub_drains_backlog_in_idempotent_batches(self):
+        await self._run_batch_drain_scenario('hub')
+
+    async def test_relay_drains_backlog_in_idempotent_batches(self):
+        await self._run_batch_drain_scenario('relay')
+
+    async def test_conflict_won_in_batch_one_is_not_replayed_in_batch_two(self):
+        with patch.object(c, 'STATE_DIR', self.relay_state), \
+                patch.object(c.cfg, 'PARTICIPANTS', ('polaris', 'workstation')):
+            relay = self._make_relay()
+            for name in ('polaris', 'workstation'):
+                self.assertTrue((await relay.participant_event({
+                    'protocol': 2, 'participantId': name, 'event': 'participant-enroll',
+                    'tabIds': ['t'], 'records': {'f': ['folder', 'd']},
+                }))['ok'])
+            # Batch 1 in queue: big tab; Batch 2 in queue: older edit to folder f + big tab.
+            relay.replicas['polaris']['queue'] = [
+                {'closedTabIds': [], 'openedTabRecords': [{'id': 'w1', 'pad': 'a' * 500}],
+                 'structureRecords': [], 'deletedStructureIds': []},
+                {'closedTabIds': [], 'openedTabRecords': [{'id': 'w2', 'pad': 'b' * 500}],
+                 'structureRecords': [{'id': 'f', 'value': 'older-remote'}], 'deletedStructureIds': []},
+            ]
+            with patch.object(c.cfg, 'MAX_MESSAGE_BYTES', 900):
+                r1 = await relay.participant_event({
+                    'protocol': 2, 'participantId': 'polaris', 'event': 'participant-exchange',
+                    'requestId': 'p-1', 'sameBrowser': True,
+                    'structureRecords': [{'id': 'f', 'value': 'newer-polaris'}],
+                })
+                self.assertTrue(r1['ok'], r1)
+                self.assertEqual(r1['count'], 1)
+                self.assertTrue(r1['hasMore'])
+                peer_p = relay.replicas['polaris']
+                self.assertTrue((await relay.participant_event({
+                    'protocol': 2, 'participantId': 'polaris', 'event': 'participant-ack',
+                    'requestId': 'p-1', 'tabIds': peer_p['tabIds'], 'baselineRecords': {'f': ['folder', 'd-new']},
+                }))['ok'])
+                # Batch 2 arrives with empty outgoing delta: older edit to f MUST be gone.
+                r2 = await relay.participant_event({
+                    'protocol': 2, 'participantId': 'polaris', 'event': 'participant-exchange',
+                    'requestId': 'p-2', 'sameBrowser': True,
+                })
+                self.assertTrue(r2['ok'], r2)
+                self.assertEqual(r2['deliveries'][0]['openedTabRecords'][0]['id'], 'w2')
+                self.assertEqual(r2['deliveries'][0]['structureRecords'], [])
+                self.assertFalse(r2['hasMore'])
+
+    async def test_single_oversized_delivery_blocks_cleanly_without_side_effects(self):
+        for mode in ('hub', 'relay'):
+            state_dir = self.root / f'oversized-{mode}'
+            state_dir.mkdir()
+            with patch.object(c, 'STATE_DIR', state_dir), \
+                    patch.object(c, 'STATE_FILE', state_dir / 'state.json'), \
+                    patch.object(c.cfg, 'PARTICIPANTS', ('polaris', 'sirius', 'workstation')), \
+                    patch.object(c.cfg, 'COORDINATOR_ID', 'sirius'):
+                coord = self._make_hub() if mode == 'hub' else self._make_relay()
+                for name in ('polaris', 'workstation'):
+                    self.assertTrue((await coord.participant_event({
+                        'protocol': 2, 'participantId': name, 'event': 'participant-enroll',
+                        'tabIds': ['t'], 'records': {'f': ['folder', 'd']},
+                    }))['ok'])
+                giant = {'closedTabIds': [], 'openedTabRecords': [{'id': 'huge', 'pad': 'z' * 2000}],
+                         'structureRecords': [], 'deletedStructureIds': []}
+                coord.replicas['polaris']['queue'].append(giant)
+                before_replicas = copy.deepcopy(coord.replicas)
+                with patch.object(c.cfg, 'MAX_MESSAGE_BYTES', 1000):
+                    res = await coord.participant_event({
+                        'protocol': 2, 'participantId': 'polaris', 'event': 'participant-exchange',
+                        'requestId': 'p-1', 'sameBrowser': True, 'openedTabRecords': [{'id': 'p-local'}],
+                    })
+                self.assertFalse(res['ok'])
+                self.assertIn('response limit', res['error'])
+                self.assertEqual(coord.replicas, before_replicas)
+                self.assertEqual(coord.replicas['workstation']['queue'], [])
+                if mode == 'hub':
+                    coord.apply_mac_changes.assert_not_awaited()
+                    self.assertFalse(coord.intent_file.exists())
+
+    def test_exact_wire_byte_boundary_fits_and_one_byte_less_splits(self):
+        q = [
+            {'closedTabIds': [], 'openedTabRecords': [{'id': 'a', 'pad': 'x' * 100}],
+             'structureRecords': [], 'deletedStructureIds': []},
+            {'closedTabIds': [], 'openedTabRecords': [{'id': 'b', 'pad': 'y' * 100}],
+             'structureRecords': [], 'deletedStructureIds': []},
+        ]
+        full = c.plan_delivery_batch(q, set(), 'req-exact', 10_000)
+        self.assertIsInstance(full, c.DeliveryBatch)
+        exact_bytes = c.wire_json_size(full.reply)
+        fit = c.plan_delivery_batch(q, set(), 'req-exact', exact_bytes)
+        self.assertIsInstance(fit, c.DeliveryBatch)
+        self.assertEqual(fit.reply['count'], 2)
+        self.assertFalse(fit.reply['hasMore'])
+        self.assertEqual(c.wire_json_size(fit.reply), exact_bytes)
+
+        split = c.plan_delivery_batch(q, set(), 'req-exact', exact_bytes - 1)
+        self.assertIsInstance(split, c.DeliveryBatch)
+        self.assertEqual(split.reply['count'], 1)
+        self.assertTrue(split.reply['hasMore'])
+        self.assertLessEqual(c.wire_json_size(split.reply), exact_bytes - 1)
+
+    async def test_real_16_mib_backlog_converges_over_unix_socket_and_focusctl(self):
+        import contextlib
+        import io
+        import focusctl
+        state_dir = self.root / 'e2e-16mib'
+        state_dir.mkdir()
+        sock_path = state_dir / 'coordinator.sock'
+        with patch.object(c, 'STATE_DIR', state_dir), \
+                patch.object(c.cfg, 'PARTICIPANTS', ('polaris', 'workstation')):
+            relay = self._make_relay()
+            for name in ('polaris', 'workstation'):
+                self.assertTrue((await relay.participant_event({
+                    'protocol': 2, 'participantId': name, 'event': 'participant-enroll',
+                    'tabIds': ['t'], 'records': {'f': ['folder', 'd']},
+                }))['ok'])
+            # Reproduces the exact audit scenario: 17 x ~1 MiB queued batches (>17 MiB > 16 MiB).
+            blob = 'x' * (1024 * 1024)
+            for i in range(17):
+                relay.replicas['polaris']['queue'].append({
+                    'closedTabIds': [],
+                    'openedTabRecords': [{'id': f'big-{i}', 'data': blob}],
+                    'structureRecords': [],
+                    'deletedStructureIds': [],
+                })
+            server = await c.start_server(relay, sock_path)
+
+            def call_focusctl(payload_dict: dict) -> tuple[int, dict]:
+                buf_out = io.StringIO()
+                buf_in = io.StringIO(json.dumps(payload_dict, separators=(',', ':')))
+                with patch.object(focusctl.cfg, 'SOCKET', sock_path), \
+                        patch('sys.argv', ['focusctl.py', '-']), \
+                        patch('sys.stdin', buf_in), \
+                        contextlib.redirect_stdout(buf_out):
+                    code = focusctl.main()
+                return code, json.loads(buf_out.getvalue())
+
+            async with server:
+                delivered: list[str] = []
+                batches = 0
+                while True:
+                    batches += 1
+                    req = {
+                        'protocol': 2, 'participantId': 'polaris', 'event': 'participant-exchange',
+                        'requestId': f'big-req-{batches}', 'sameBrowser': True,
+                    }
+                    code, rep = await asyncio.to_thread(call_focusctl, req)
+                    self.assertEqual(code, 0, rep)
+                    self.assertTrue(rep['ok'], rep)
+                    # Retry same requestId on batch 1 to prove idempotency over the real socket.
+                    if batches == 1:
+                        code_retry, rep_retry = await asyncio.to_thread(call_focusctl, req)
+                        self.assertEqual(code_retry, 0)
+                        self.assertEqual(rep_retry, rep)
+                    for d in rep['deliveries']:
+                        for tab in d['openedTabRecords']:
+                            delivered.append(tab['id'])
+                    peer_p = relay.replicas['polaris']
+                    ack_code, ack_rep = await asyncio.to_thread(call_focusctl, {
+                        'protocol': 2, 'participantId': 'polaris', 'event': 'participant-ack',
+                        'requestId': f'big-req-{batches}', 'tabIds': peer_p['tabIds'],
+                        'baselineRecords': peer_p['records'],
+                    })
+                    self.assertEqual(ack_code, 0, ack_rep)
+                    if not rep['hasMore']:
+                        break
+            self.assertGreaterEqual(batches, 2)
+            self.assertEqual(delivered, [f'big-{i}' for i in range(17)])
+            self.assertEqual(relay.replicas['polaris']['queue'], [])
