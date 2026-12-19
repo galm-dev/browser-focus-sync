@@ -1,12 +1,8 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
-import configparser
 import hashlib
 import json
-import os
-import shutil
-import signal
 import socket
 import subprocess
 import sys
@@ -26,7 +22,6 @@ BASE = cfg.DATA_DIR
 PYTHON = cfg.PYTHON
 SYNC = cfg.CODE_DIR / "sync_now.py"
 EXECUTABLE = str(cfg.get("linux", "executable", ""))
-RESTART_BLOCKED = BASE / "linux-restart-blocked"
 CONTROL_REQUEST = BASE / "linux-control-request"
 BRIDGE_STATUS = BASE / "linux-control-bridge.json"
 # One lease per process, held from the first need of control to the end of the
@@ -226,73 +221,6 @@ def install_bridge(port: int = 2828) -> bool:
             client.delete_session()
         except Exception:
             pass
-
-
-def snapshot_session(profile: Path) -> Path:
-    backup = BASE / "linux-restart-backups" / str(time.time_ns())
-    backup.mkdir(parents=True)
-    files = [
-        profile / "zen-sessions.jsonlz4",
-        profile / "sessionstore.jsonlz4",
-        profile / "sessionstore-backups/recovery.jsonlz4",
-        profile / "sessionstore-backups/recovery.baklz4",
-        profile / "sessionstore-backups/previous.jsonlz4",
-    ]
-    for source in files:
-        if source.exists():
-            destination = backup / source.relative_to(profile)
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(source, destination)
-    return backup
-
-
-def restore_session(profile: Path, backup: Path) -> None:
-    for source in backup.rglob("*"):
-        if source.is_file():
-            destination = profile / source.relative_to(backup)
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(source, destination)
-
-
-def stop_twilight() -> bool:
-    pid = twilight_pid()
-    if pid is None:
-        return True
-    os.kill(pid, signal.SIGTERM)
-    for _ in range(120):
-        if twilight_pid() is None:
-            return True
-        time.sleep(0.25)
-    return False
-
-
-def start_twilight(*, controlled: bool) -> bool:
-    unit = f"twilight-focus-browser-{time.time_ns()}"
-    command = [
-        "/usr/bin/systemd-run",
-        "--user",
-        f"--unit={unit}",
-        "--collect",
-        "--property=Type=exec",
-        "--quiet",
-        "--setenv=LANG=C.UTF-8",
-        "--setenv=LC_ALL=C.UTF-8",
-        "--setenv=MOZ_DISABLE_AUTO_SAFE_MODE=1",
-        EXECUTABLE,
-        "--profile",
-        str(profile_path()),
-        "--restore-last-session",
-    ]
-    if controlled:
-        command.extend(["--marionette", "--remote-allow-system-access"])
-    if run(command, timeout=15).returncode != 0:
-        return False
-    for _ in range(120):
-        ready = twilight_pid() is not None and marionette_ready() == controlled
-        if ready:
-            return True
-        time.sleep(0.25)
-    return False
 
 
 def acquire() -> bool:
