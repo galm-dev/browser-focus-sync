@@ -52,7 +52,10 @@ def local_only_url(url: str) -> bool:
 
 def read_session(profile: Path) -> dict:
     payload = (profile / "zen-sessions.jsonlz4").read_bytes()
-    return json.loads(lz4.block.decompress(payload[8:]))
+    try:
+        return json.loads(lz4.block.decompress(payload[8:]))
+    except lz4.block.LZ4BlockError as error:
+        raise ValueError(f"Unreadable Zen session file: {error}") from error
 
 
 
