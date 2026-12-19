@@ -8,6 +8,7 @@ import secrets
 import sys
 import time
 from pathlib import Path
+from typing import NamedTuple
 
 import bfs_config as cfg
 
@@ -27,6 +28,9 @@ LINUX_ACTIVE_BASELINE = BASE / "linux-active-baseline.json"
 AUTHORIZED_TOMBSTONES = BASE / "authorized-linux-tombstones.json"
 IDLE_EVENTS = BASE / "idle-events"
 IDLE_THRESHOLD_MS = 30000
+TOOL_TIMEOUT_SECONDS = 120.0
+INSPECT_TIMEOUT_SECONDS = 20.0
+TERMINATE_GRACE_SECONDS = 5.0
 
 
 class Outgoing:
@@ -129,23 +133,81 @@ class Coordinator:
     def linux_twilight_identity(self) -> str | None:
         return linux_control.twilight_identity()
 
-    async def run_tool(self, *args: str) -> tuple[int | None, dict[str, object] | None, str]:
+    async def _terminate_and_reap(
+        self, process: asyncio.subprocess.Process,
+    ) -> tuple[bytes, bytes]:
+        if process.returncode is None:
+            try:
+                process.terminate()
+            except ProcessLookupError:
+                pass
+            try:
+                output, errors = await asyncio.wait_for(
+                    process.communicate(), timeout=TERMINATE_GRACE_SECONDS,
+                )
+                return output, errors or b""
+            except TimeoutError:
+                if process.returncode is None:
+                    try:
+                        process.kill()
+                    except ProcessLookupError:
+                        pass
+                try:
+                    output, errors = await asyncio.wait_for(
+                        process.communicate(), timeout=TERMINATE_GRACE_SECONDS,
+                    )
+                    return output, errors or b""
+                except TimeoutError:
+                    await process.wait()
+                    return b"", b""
+        await process.wait()
+        return b"", b""
+
+    async def run_subprocess(
+        self,
+        *command: str,
+        timeout: float | None = None,
+        combine_stderr: bool = False,
+    ) -> tuple[int | None, bytes, bytes, bool]:
+        limit = TOOL_TIMEOUT_SECONDS if timeout is None else timeout
         process = await asyncio.create_subprocess_exec(
-            str(SYNC), *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            *command,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT if combine_stderr else asyncio.subprocess.PIPE,
         )
-        output, errors = await process.communicate()
+        try:
+            output, errors = await asyncio.wait_for(process.communicate(), timeout=limit)
+            return process.returncode, output, errors or b"", False
+        except TimeoutError:
+            output, errors = await self._terminate_and_reap(process)
+            return None, output, errors, True
+        except BaseException:
+            await self._terminate_and_reap(process)
+            raise
+
+    async def run_tool(
+        self, *args: str, timeout: float | None = None,
+    ) -> tuple[int | None, dict[str, object] | None, str]:
+        limit = TOOL_TIMEOUT_SECONDS if timeout is None else timeout
+        code, output, errors, timed_out = await self.run_subprocess(
+            str(SYNC), *args, timeout=limit,
+        )
         detail = (
             f"stdout={output.decode(errors='replace').strip()[:2000]!r} "
             f"stderr={errors.decode(errors='replace').strip()[:2000]!r}"
         )
+        if timed_out:
+            return None, None, f"timed out after {limit:g}s {detail}"
         try:
             payload = json.loads(output)
         except json.JSONDecodeError:
             payload = None
-        return process.returncode, payload if isinstance(payload, dict) else None, detail
+        return code, payload if isinstance(payload, dict) else None, detail
 
     async def live_tab_ids(self) -> set[str] | None:
-        code, payload, detail = await self.run_tool(str(SYNC_SCRIPT), "--inspect")
+        code, payload, detail = await self.run_tool(
+            str(SYNC_SCRIPT), "--inspect", timeout=INSPECT_TIMEOUT_SECONDS,
+        )
         if code == 0 and payload and payload.get("ok") and isinstance(payload.get("tabIds"), list):
             return set(payload["tabIds"])
         print(f"Twilight tab inspection failed: exit={code} {detail}", flush=True)
@@ -334,23 +396,27 @@ class Coordinator:
         if authorization:
             AUTHORIZED_TOMBSTONES.write_text(json.dumps(sorted(authorization)))
             command.extend(["--allow-tombstones-file", str(AUTHORIZED_TOMBSTONES)])
-        process = None
+        code: int | None = None
         output = b""
+        timed_out = False
         try:
-            process = await asyncio.create_subprocess_exec(
-                *command,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
+            code, output, _, timed_out = await self.run_subprocess(
+                *command, timeout=TOOL_TIMEOUT_SECONDS, combine_stderr=True,
             )
-            output, _ = await process.communicate()
         finally:
             AUTHORIZED_TOMBSTONES.unlink(missing_ok=True)
             clean = await self.release_linux_control()
-        if process is None or not clean:
-            return False
         message = output.decode(errors="replace").strip()
-        print(f"linux-sync reason={reason} exit={process.returncode} {message}", flush=True)
-        if process.returncode == 0:
+        if timed_out:
+            print(
+                f"linux-sync reason={reason} exit=timeout timed out after {TOOL_TIMEOUT_SECONDS:g}s {message}",
+                flush=True,
+            )
+            return False
+        if not clean:
+            return False
+        print(f"linux-sync reason={reason} exit={code} {message}", flush=True)
+        if code == 0:
             self.linux_flushed_at = time.time()
             self.save_state()
             return True
@@ -573,6 +639,98 @@ class Coordinator:
         }
 
 
+class DeliveryBatch(NamedTuple):
+    deliveries: list[dict[str, object]]
+    remaining: list[dict[str, object]]
+    reply: dict[str, object]
+
+
+def delivery_has_changes(delivery: dict[str, object]) -> bool:
+    return any(
+        delivery.get(key)
+        for key in ("closedTabIds", "openedTabRecords", "structureRecords", "deletedStructureIds")
+    )
+
+
+def filter_delivery(queued: dict[str, object], decided: set[str]) -> dict[str, object]:
+    return {
+        "closedTabIds": [x for x in queued.get("closedTabIds", []) if x not in decided],
+        "openedTabRecords": [x for x in queued.get("openedTabRecords", []) if not structure.record_ids([x]) & decided],
+        "structureRecords": [x for x in queued.get("structureRecords", []) if not structure.record_ids([x]) & decided],
+        "deletedStructureIds": [x for x in queued.get("deletedStructureIds", []) if x not in decided],
+    }
+
+
+def wire_json_size(payload: dict[str, object]) -> int:
+    return len((json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8"))
+
+
+def plan_delivery_batch(
+    queue: list[dict[str, object]],
+    decided: set[str],
+    request_id: str,
+    max_bytes: int,
+) -> DeliveryBatch | str:
+    """Select the longest queue prefix whose serialized wire reply fits in ``max_bytes``.
+
+    Filters the full queue against ``decided`` so later batches cannot replay
+    older edits superseded by this exchange. Returns an error string when even
+    the first queued delivery (or an empty reply) exceeds ``max_bytes``.
+    """
+    filtered = [filter_delivery(queued, decided) for queued in queue]
+    if not filtered:
+        reply: dict[str, object] = {
+            "ok": True, "requestId": request_id, "deliveries": [], "count": 0, "hasMore": False,
+        }
+        size = wire_json_size(reply)
+        if size > max_bytes:
+            return f"exchange reply exceeds response limit ({size} > {max_bytes} bytes); queue preserved"
+        return DeliveryBatch([], [], reply)
+
+    has_non_empty_after = [False] * len(filtered)
+    seen_non_empty = False
+    for index in range(len(filtered) - 1, -1, -1):
+        has_non_empty_after[index] = seen_non_empty
+        if delivery_has_changes(filtered[index]):
+            seen_non_empty = True
+
+    count = 0
+    items_bytes = 0
+    for index, item in enumerate(filtered):
+        item_size = len(json.dumps(item, separators=(",", ":")).encode("utf-8"))
+        candidate_count = index + 1
+        candidate_items_bytes = items_bytes + item_size + (1 if index > 0 else 0)
+        candidate_has_more = has_non_empty_after[index]
+        envelope_bytes = wire_json_size({
+            "ok": True,
+            "requestId": request_id,
+            "deliveries": [],
+            "count": candidate_count,
+            "hasMore": candidate_has_more,
+        })
+        if envelope_bytes + candidate_items_bytes > max_bytes:
+            if count == 0:
+                needed = envelope_bytes + candidate_items_bytes
+                return (
+                    f"single queued delivery exceeds response limit "
+                    f"({needed} > {max_bytes} bytes); queue preserved for offline reconciliation"
+                )
+            break
+        count = candidate_count
+        items_bytes = candidate_items_bytes
+
+    deliveries = filtered[:count]
+    remaining = [item for item in filtered[count:] if delivery_has_changes(item)]
+    reply = {
+        "ok": True,
+        "requestId": request_id,
+        "deliveries": deliveries,
+        "count": count,
+        "hasMore": bool(remaining),
+    }
+    return DeliveryBatch(deliveries, remaining, reply)
+
+
 def peer_status(peer: dict) -> dict:
     """Read-only view of what the hub committed for one participant."""
     return {"ok": True, "last": peer["last"], "awaitingAck": bool(peer["reply"]) and not peer.get("acked"),
@@ -649,6 +807,8 @@ class ParticipantCoordinator(Coordinator):
         if event == "participant-ack":
             if peer["reply"] is None or message.get("requestId") != peer["last"]:
                 return {"ok": False, "error": "stale ACK"}
+            if peer.get("acked"):
+                return {"ok": True}
             acknowledged = structure.valid_digests(message.get("baselineRecords"))
             if acknowledged is None or sorted(message.get("tabIds", [])) != peer["tabIds"]:
                 return {"ok": False, "error": "ACK inventory mismatch"}
@@ -664,6 +824,8 @@ class ParticipantCoordinator(Coordinator):
         if request_id == peer["last"]:
             if message != peer["request"]:
                 return {"ok": False, "error": "request ID reused with different content"}
+            if wire_json_size(peer["reply"]) > cfg.MAX_MESSAGE_BYTES:
+                return {"ok": False, "error": "cached reply exceeds response limit; reconcile offline"}
             return peer["reply"]
         if peer["reply"] and not peer.get("acked"):
             return {"ok": False, "error": "ACK required before next exchange"}
@@ -681,6 +843,15 @@ class ParticipantCoordinator(Coordinator):
         local = await self.linux_outgoing()
         if local is None or hub_identity is None:
             return {"ok": False, "error": "hub baseline/export unavailable"}
+        # Later serialized edits win over queued older edits of the same record.
+        decided = set(closed) | structure.record_ids(opened + records) | set(deleted)
+        local_message = local.message()
+        candidate_queue = list(peer["queue"])
+        if delivery_has_changes(local_message):
+            candidate_queue.append(local_message)
+        batch = plan_delivery_batch(candidate_queue, decided, request_id, cfg.MAX_MESSAGE_BYTES)
+        if isinstance(batch, str):
+            return {"ok": False, "error": batch}
         # Persist intent BEFORE touching the browser. Interrupted/failed applies
         # require explicit reconciliation, rather than replaying inferred closes.
         self.intent_file.write_text(json.dumps(message))
@@ -694,7 +865,7 @@ class ParticipantCoordinator(Coordinator):
             self.control_held = False
             if not await asyncio.to_thread(linux_control.release):
                 return {"ok": False, "error": "control cleanup failed; intent retained"}
-        self.fanout(cfg.COORDINATOR_ID, local.message())
+        self.fanout(cfg.COORDINATOR_ID, local_message)
         self.fanout(participant, {"closedTabIds": closed, "openedTabRecords": opened,
                                   "structureRecords": records, "deletedStructureIds": deleted})
         if hub_identity != self.linux_twilight_identity():
@@ -703,28 +874,17 @@ class ParticipantCoordinator(Coordinator):
         hub_ids = (local.tab_ids - set(closed)) | structure.record_ids(opened)
         if not await self.save_linux_active_baseline(hub_ids, hub_records, None if changing else local.fingerprint):
             return {"ok": False, "error": "baseline commit failed; intent retained"}
-        # Later serialized edits win over queued older edits of the same record.
-        decided = set(closed) | structure.record_ids(opened + records) | set(deleted)
-        deliveries = []
-        for queued in peer["queue"]:
-            deliveries.append({
-                "closedTabIds": [x for x in queued.get("closedTabIds", []) if x not in decided],
-                "openedTabRecords": [x for x in queued.get("openedTabRecords", []) if not structure.record_ids([x]) & decided],
-                "structureRecords": [x for x in queued.get("structureRecords", []) if not structure.record_ids([x]) & decided],
-                "deletedStructureIds": [x for x in queued.get("deletedStructureIds", []) if x not in decided],
-            })
         ids = (set(peer["tabIds"]) - set(closed)) | structure.record_ids(opened)
         digests = dict(peer["records"])
-        for delivery in deliveries:
+        for delivery in batch.deliveries:
             ids = (ids - set(delivery["closedTabIds"])) | structure.record_ids(delivery["openedTabRecords"])
         # The peer sends the exact acknowledged digests on its next request;
         # structure deletion authority is limited to IDs it explicitly observed.
         observed = structure.valid_digests(message.get("baselineRecords"))
         if observed is not None:
             digests = observed
-        peer.update(tabIds=sorted(ids), records=digests, last=request_id, request=message, acked=False,
-                    reply={"ok": True, "requestId": request_id, "deliveries": deliveries,
-                           "count": len(peer["queue"])})
+        peer.update(queue=batch.deliveries + batch.remaining, tabIds=sorted(ids), records=digests,
+                    last=request_id, request=message, acked=False, reply=batch.reply)
         self.persist_replicas()
         self.intent_file.unlink()
         return peer["reply"]
@@ -857,6 +1017,8 @@ class RelayCoordinator:
         if request_id == peer["last"]:
             if message != peer["request"]:
                 return {"ok": False, "error": "request ID reused with different content"}
+            if wire_json_size(peer["reply"]) > cfg.MAX_MESSAGE_BYTES:
+                return {"ok": False, "error": "cached reply exceeds response limit; reconcile offline"}
             return peer["reply"]
         if peer["reply"] and not peer.get("acked"):
             return {"ok": False, "error": "ACK required before next exchange"}
@@ -870,29 +1032,24 @@ class RelayCoordinator:
             return {"ok": False, "error": "deletion outside participant baseline"}
         if not message.get("sameBrowser", False) and (closed or deleted):
             return {"ok": False, "error": "identity change cannot authorize deletions"}
+        decided = set(closed) | structure.record_ids(opened + records) | set(deleted)
+        batch = plan_delivery_batch(peer["queue"], decided, request_id, cfg.MAX_MESSAGE_BYTES)
+        if isinstance(batch, str):
+            return {"ok": False, "error": batch}
         self.fanout(participant, {
             "closedTabIds": closed, "openedTabRecords": opened,
             "structureRecords": records, "deletedStructureIds": deleted,
         })
-        decided = set(closed) | structure.record_ids(opened + records) | set(deleted)
-        deliveries = []
-        for queued in peer["queue"]:
-            deliveries.append({
-                "closedTabIds": [x for x in queued.get("closedTabIds", []) if x not in decided],
-                "openedTabRecords": [x for x in queued.get("openedTabRecords", []) if not structure.record_ids([x]) & decided],
-                "structureRecords": [x for x in queued.get("structureRecords", []) if not structure.record_ids([x]) & decided],
-                "deletedStructureIds": [x for x in queued.get("deletedStructureIds", []) if x not in decided],
-            })
         ids = (set(peer["tabIds"]) - set(closed)) | structure.record_ids(opened)
         digests = dict(peer["records"])
-        for delivery in deliveries:
+        for delivery in batch.deliveries:
             ids = (ids - set(delivery["closedTabIds"])) | structure.record_ids(delivery["openedTabRecords"])
         observed = structure.valid_digests(message.get("baselineRecords"))
         if observed is not None:
             digests = observed
         peer.update(
-            tabIds=sorted(ids), records=digests, last=request_id, request=message, acked=False,
-            reply={"ok": True, "requestId": request_id, "deliveries": deliveries, "count": len(peer["queue"])},
+            queue=batch.deliveries + batch.remaining, tabIds=sorted(ids), records=digests,
+            last=request_id, request=message, acked=False, reply=batch.reply,
         )
         self.persist_replicas()
         return peer["reply"]
