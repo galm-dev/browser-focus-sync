@@ -46,7 +46,7 @@ def run(command: list[str], timeout: int = 120) -> subprocess.CompletedProcess[s
 
 
 def profile_path() -> Path:
-    return cfg.profile("linux")
+    return cfg.profile_dir("linux")
 
 
 def twilight_pid() -> int | None:
@@ -63,7 +63,7 @@ def twilight_pid() -> int | None:
             if cfg.runs_other_profile([part.decode() for part in command], profile):
                 continue
             started = int((proc / "stat").read_text().rsplit(")", 1)[1].split()[19])
-        except (FileNotFoundError, PermissionError, UnicodeDecodeError, IndexError, ValueError):
+        except (OSError, UnicodeDecodeError, IndexError, ValueError):
             continue
         if newest is None or started > newest[0]:
             newest = (started, int(proc.name))
@@ -76,7 +76,7 @@ def twilight_identity() -> str | None:
         return None
     try:
         started = Path(f"/proc/{pid}/stat").read_text().split()[21]
-    except (FileNotFoundError, PermissionError, IndexError):
+    except (OSError, IndexError):
         return None
     return f"{pid}:{started}"
 
@@ -308,6 +308,32 @@ def acquire() -> bool:
         print(f"Linux Twilight control unavailable ({error.code}): {error}; refusing to restart it", flush=True)
         return False
     return True
+
+
+ADOPTION_RETRY_SECONDS = 30.0
+ADOPTION_FAILED: dict[str, float] = {}
+
+
+def adopt_startup_listener() -> bool:
+    """If Linux Twilight restarted itself (update/about:restart) with Marionette on and no bridge,
+    install the bridge and turn Marionette off right away instead of leaving webdriver active."""
+    if LEASE.held or not marionette_ready() or bridge_ready():
+        return False
+    identity = twilight_identity()
+    if identity is None:
+        return False
+    now = time.monotonic()
+    last_failed = ADOPTION_FAILED.get(identity)
+    if last_failed is not None and now - last_failed < ADOPTION_RETRY_SECONDS:
+        return False
+    request_control(True)
+    if install_bridge() and release():
+        ADOPTION_FAILED.pop(identity, None)
+        print(f"Control bridge installed in place for Linux Twilight {identity}", flush=True)
+        return True
+    request_control(False)
+    ADOPTION_FAILED[identity] = now
+    return False
 
 
 def bootstrap() -> bool:

@@ -47,7 +47,7 @@ def run(command: list[str], timeout: int = 120) -> subprocess.CompletedProcess[s
 
 
 def profile_path() -> Path:
-    return cfg.profile("windows")
+    return cfg.profile_dir("windows")
 
 
 def _command_runs_other_profile(command_line: str, configured: Path | None) -> bool:
@@ -266,8 +266,11 @@ def adopt_startup_listener() -> bool:
         return False
     request_control(True)
     if not install_bridge():
+        request_control(False)
         return False
     ok = release()
+    if not ok:
+        request_control(False)
     if ok:
         print(f"Control bridge installed in place for Windows Twilight {identity}", flush=True)
     return ok

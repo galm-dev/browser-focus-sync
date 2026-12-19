@@ -46,8 +46,16 @@ def path(section: str, key: str, default=None) -> Path:
     return result
 
 
-def profile(platform: str) -> Path:
+def profile_dir(platform: str) -> Path:
+    """Configured browser profile directory; valid even while Zen rotates its session file."""
     result = path(platform, "profile")
+    if not result.is_dir():
+        raise ConfigError(f"[{platform}] profile directory does not exist: {result}")
+    return result
+
+
+def profile(platform: str) -> Path:
+    result = profile_dir(platform)
     if not (result / "zen-sessions.jsonlz4").is_file():
         raise ConfigError(f"[{platform}] profile has no Zen session file: {result}")
     return result
@@ -187,6 +195,6 @@ def validate_participant_config() -> None:
 def lock_profile_daemon(platform: str):
     """Lifetime lock shared by coordinator and participant roles for this profile."""
     import fcntl
-    lock = (profile(platform) / ".browser-focus-sync-daemon.lock").open("a")
+    lock = (profile_dir(platform) / ".browser-focus-sync-daemon.lock").open("a")
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     return lock
