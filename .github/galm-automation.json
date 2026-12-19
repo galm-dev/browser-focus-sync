@@ -1,0 +1,11 @@
+{
+  "base": "main",
+  "reviewer": true,
+  "pr_updater": true,
+  "auto_fix": true,
+  "auto_merge": true,
+  "verify": [
+    "python3 -m compileall -q runtime manage.py tests",
+    "env PYTHONPATH=runtime BROWSER_FOCUS_SYNC_CONFIG=/tmp/browser-focus-sync-ci-no-config.toml uv run --quiet --no-project --python 3.12 --with-requirements requirements.txt python -m unittest discover -s tests"
+  ]
+}
