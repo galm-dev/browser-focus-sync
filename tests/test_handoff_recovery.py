@@ -76,4 +76,124 @@ class RecoveryTests(unittest.TestCase):
         with patch.object(lc,'marionette_ready',return_value=False),patch.object(lc,'time'),patch.object(lc,'bridge_ready',return_value=False),patch.object(lc,'install_bridge') as install:
             self.assertFalse(lc.bootstrap());install.assert_not_called()
 
+
+class CoordinatorTimeoutTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    def _coordinator(self):
+        with patch.object(c.Coordinator, "load_state"):
+            coord = c.Coordinator()
+        coord.save_state = lambda: None
+        return coord
+
+    def _hang_script(self, name: str, *, ignore_sigterm: bool = False) -> tuple[Path, Path]:
+        pid_file = self.root / f"{name}.pid"
+        script = self.root / f"{name}.py"
+        body = [
+            "import os, signal, sys, time",
+            f"open({str(pid_file)!r}, 'w').write(str(os.getpid()))",
+        ]
+        if ignore_sigterm:
+            body.append("signal.signal(signal.SIGTERM, signal.SIG_IGN)")
+        body.append("time.sleep(5)")
+        script.write_text("\n".join(body) + "\n")
+        return script, pid_file
+
+    def _pid_alive(self, pid: int) -> bool:
+        import os
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+
+    async def test_run_tool_times_out_terminates_and_reaps_child(self):
+        import sys, time
+        script, pid_file = self._hang_script("hang_term")
+        coord = self._coordinator()
+        started = time.monotonic()
+        with patch.object(c, "SYNC", Path(sys.executable)), \
+                patch.object(c, "TOOL_TIMEOUT_SECONDS", 0.2), \
+                patch.object(c, "TERMINATE_GRACE_SECONDS", 0.5):
+            code, payload, detail = await coord.run_tool(str(script))
+        self.assertLess(time.monotonic() - started, 2.0)
+        self.assertIsNone(code)
+        self.assertIsNone(payload)
+        self.assertIn("timed out", detail)
+        pid = int(pid_file.read_text())
+        self.assertFalse(self._pid_alive(pid))
+
+    async def test_run_tool_escalates_to_sigkill_when_child_ignores_sigterm(self):
+        import sys, time
+        script, pid_file = self._hang_script("hang_kill", ignore_sigterm=True)
+        coord = self._coordinator()
+        started = time.monotonic()
+        with patch.object(c, "SYNC", Path(sys.executable)), \
+                patch.object(c, "TOOL_TIMEOUT_SECONDS", 0.2), \
+                patch.object(c, "TERMINATE_GRACE_SECONDS", 0.2):
+            code, payload, detail = await coord.run_tool(str(script))
+        self.assertLess(time.monotonic() - started, 2.0)
+        self.assertIsNone(code)
+        self.assertIsNone(payload)
+        self.assertIn("timed out", detail)
+        pid = int(pid_file.read_text())
+        self.assertFalse(self._pid_alive(pid))
+
+    async def test_apply_mac_changes_reaps_child_before_releasing_lease(self):
+        import sys, time
+        script, pid_file = self._hang_script("hang_apply")
+        coord = self._coordinator()
+        alive_at_release: list[bool] = []
+
+        def release():
+            alive_at_release.append(self._pid_alive(int(pid_file.read_text())))
+            return True
+
+        started = time.monotonic()
+        with patch.object(c, "BASE", self.root), \
+                patch.object(c, "SYNC", Path(sys.executable)), \
+                patch.object(c, "STRUCTURE_RECORDS", script), \
+                patch.object(c, "TOOL_TIMEOUT_SECONDS", 0.2), \
+                patch.object(c, "TERMINATE_GRACE_SECONDS", 0.5), \
+                patch.object(c.linux_control, "acquire", return_value=True), \
+                patch.object(c.linux_control, "release", side_effect=release) as rel, \
+                patch("builtins.print"):
+            report = await coord.apply_mac_changes(["t1"], [], [], [])
+        self.assertLess(time.monotonic() - started, 2.0)
+        self.assertIsNone(report)
+        self.assertEqual(rel.call_count, 1)
+        self.assertEqual(alive_at_release, [False])
+        self.assertFalse((self.root / "incoming-mac-changes.json").exists())
+
+    async def test_sync_linux_times_out_reaps_before_release_and_cleans_tombstones(self):
+        import sys, time
+        script, pid_file = self._hang_script("hang_sync")
+        coord = self._coordinator()
+        tombstones = self.root / "tombstones.json"
+        alive_at_release: list[bool] = []
+
+        def release():
+            alive_at_release.append(self._pid_alive(int(pid_file.read_text())))
+            return True
+
+        started = time.monotonic()
+        with patch.object(c, "SYNC", Path(sys.executable)), \
+                patch.object(c, "SYNC_SCRIPT", script), \
+                patch.object(c, "AUTHORIZED_TOMBSTONES", tombstones), \
+                patch.object(c, "TOOL_TIMEOUT_SECONDS", 0.2), \
+                patch.object(c, "TERMINATE_GRACE_SECONDS", 0.5), \
+                patch.object(c.linux_control, "acquire", return_value=True), \
+                patch.object(c.linux_control, "release", side_effect=release) as rel, \
+                patch("builtins.print"):
+            ok = await coord.sync_linux("before-mac", allowed_tombstone_ids={"t1"})
+        self.assertLess(time.monotonic() - started, 2.0)
+        self.assertFalse(ok)
+        self.assertEqual(coord.linux_flushed_at, 0.0)
+        self.assertEqual(rel.call_count, 1)
+        self.assertEqual(alive_at_release, [False])
+        self.assertFalse(tombstones.exists())
+
 if __name__=='__main__': unittest.main()

@@ -468,9 +468,14 @@ inspect the saved request/reply and actual resulting inventories/digests, and
 reconcile the affected baselines and queues explicitly before clearing the
 intent. There is deliberately no automated reseed/recovery command. Atomic file
 replacement covers process interruption; power-loss durability is not guaranteed.
-Queues have no retention limit; a long-offline peer may exceed the existing
-16 MiB transport limit and require offline reconciliation. Sirius must be online
-for replication; real-browser cross-version validation remains required.
+Queues drain in bounded prefixes that fit within the 16 MiB transport limit
+(`hasMore: true` while additional batches remain), with each batch acknowledged
+explicitly before the next is sent. Only a single queued delivery exceeding
+16 MiB (or a legacy unacknowledged cached reply already over 16 MiB) requires
+offline reconciliation; the queue is preserved without implicit ACK. Coordinator
+subprocesses run with bounded timeouts (120 s default, 20 s for tab inspection)
+and are terminated and reaped before releasing the control lease. Sirius must be
+online for replication; real-browser cross-version validation remains required.
 
 Reversible rollout: validate in three disposable profiles first (addition,
 closure and folder move in each direction, offline edits, lost reply/ACK and
