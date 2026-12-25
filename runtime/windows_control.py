@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 import socket
 import subprocess
 import sys
@@ -50,16 +49,8 @@ def profile_path() -> Path:
     return cfg.profile_dir("windows")
 
 
-def _command_runs_other_profile(command_line: str, configured: Path | None) -> bool:
-    if configured is None:
-        return False
-    match = re.search(r'(?:^|\s)(?:--?profile)(?:=|\s+)(?:"([^"]+)"|(\S+))', command_line, re.IGNORECASE)
-    if not match:
-        return False
-    named = match.group(1) or match.group(2) or ""
-    expected_win = cfg.wsl_to_windows_path(configured).rstrip("\\").lower()
-    actual_win = named.strip().strip('"').replace("/", "\\").rstrip("\\").lower()
-    return actual_win != expected_win
+# One rule for every reader of the browser identity, kept with the bridge client.
+from bridge_client import windows_command_runs_other_profile as _command_runs_other_profile  # noqa: E402
 
 
 def _matching_process() -> dict[str, object] | None:
