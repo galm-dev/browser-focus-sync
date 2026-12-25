@@ -1,6 +1,7 @@
 import json
 import os
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -227,6 +228,118 @@ class LeaseTests(unittest.TestCase):
         with self.assertRaises(bc.BridgeError) as caught:
             self.lease().acquire()
         self.assertEqual(caught.exception.code, "bridge_unavailable")
+
+
+class IdentityTests(unittest.TestCase):
+    def test_linux_skips_a_second_browser_with_another_profile(self):
+        # 08/10: a disposable Twilight on /tmp became "the browser" and hid the real bridge.
+        if not Path("/proc/self/stat").exists():
+            self.skipTest("Linux /proc only")
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = str(Path(tmp) / "zen-bin")  # argv[0] the fake browsers share
+            profile = Path(tmp) / "ours"
+
+            def browser(*args):
+                # /bin/sh stays alive in the foreground with argv[0] set to the fake path.
+                return subprocess.Popen([fake, "-c", "sleep 30; :", "sh", *args], executable="/bin/sh")
+            other = browser("--profile", str(Path(tmp) / "other"))
+            try:
+                time.sleep(0.3)
+                self.assertIsNone(bc.browser_identity(fake, "Linux", profile))
+                self.assertEqual(bc.browser_identity(fake, "Linux", None).split(":")[0], str(other.pid))
+                ours = browser("--profile", str(profile))
+                try:
+                    time.sleep(0.3)
+                    self.assertEqual(bc.browser_identity(fake, "Linux", profile).split(":")[0], str(ours.pid))
+                finally:
+                    ours.kill()
+                    ours.wait(timeout=5)
+            finally:
+                other.kill()
+                other.wait(timeout=5)
+
+    def test_profile_rules(self):
+        profile = Path("/Users/u/Profiles/x.Default (twilight)")
+        self.assertTrue(bc.runs_other_profile(["zen", "--profile", "/tmp/lab/a"], profile))
+        self.assertTrue(bc.runs_other_profile(["zen", "-profile=/tmp/lab/a"], profile))
+        self.assertFalse(bc.runs_other_profile(["zen", f"--profile={profile}"], profile))
+        self.assertFalse(bc.runs_other_profile(["zen"], profile))
+        self.assertTrue(bc.mac_command_runs_profile("/A/zen --marionette", profile))
+        self.assertTrue(bc.mac_command_runs_profile(f"/A/zen --profile {profile} --marionette", profile))
+        self.assertTrue(bc.mac_command_runs_profile(f"/A/zen --profile={profile} --marionette", profile))
+        self.assertFalse(bc.mac_command_runs_profile("/A/zen --profile /tmp/lab/a", profile))
+        self.assertFalse(bc.mac_command_runs_profile("/A/zen --profile=/tmp/lab/a", profile))
+        self.assertFalse(bc.mac_command_runs_profile(f"/A/zen --profile {profile}2 --marionette", profile))
+        win_profile = Path("/mnt/c/Users/u/AppData/Roaming/zen/Profiles/x.Default (twilight)")
+        self.assertFalse(bc.windows_command_runs_other_profile(r'"C:\Program Files\Zen\zen.exe"', win_profile))
+        self.assertFalse(bc.windows_command_runs_other_profile(
+            r'"C:\Program Files\Zen\zen.exe" --profile "c:\users\u\appdata\roaming\zen\profiles\x.default (twilight)"',
+            win_profile,
+        ))
+        self.assertTrue(bc.windows_command_runs_other_profile(
+            r'"C:\Program Files\Zen\zen.exe" --profile "C:\Temp\other"',
+            win_profile,
+        ))
+        self.assertTrue(bc.windows_command_runs_other_profile(
+            r'"C:\Program Files\Zen\zen.exe" --profile=C:\Temp\other',
+            Path(r"C:\Users\u\AppData\Roaming\zen\Profiles\x.Default (twilight)"),
+        ))
+
+    def test_mac_and_windows_identity_skip_other_profiles(self):
+        mac_exe = "/Applications/Twilight.app/Contents/MacOS/zen"
+        mac_profile = Path("/Users/u/Profiles/x.Default (twilight)")
+        ps_list = subprocess.CompletedProcess(
+            ["/bin/ps"], 0,
+            stdout=(
+                f" 101 {mac_exe} --profile /tmp/disposable --marionette\n"
+                f" 202 {mac_exe} --profile {mac_profile} --marionette\n"
+            ),
+            stderr="",
+        )
+        ps_start = subprocess.CompletedProcess(["/bin/ps"], 0, stdout="Sat Dec 19 10:00:00 2026\n", stderr="")
+        with patch.object(bc.subprocess, "run", side_effect=[ps_list, ps_start]):
+            self.assertEqual(
+                bc.browser_identity(mac_exe, "Darwin", mac_profile),
+                "202:Sat Dec 19 10:00:00 2026",
+            )
+
+        win_exe = r"C:\Program Files\Zen Twilight\zen.exe"
+        win_profile = Path("/mnt/c/Users/u/AppData/Roaming/zen/Profiles/x.Default (twilight)")
+        sample = json.dumps([
+            {
+                "pid": 300,
+                "exe": win_exe,
+                "cmd": f'"{win_exe}" --profile "C:\\Temp\\disposable"',
+                "started": 9000,
+            },
+            {
+                "pid": 200,
+                "exe": win_exe,
+                "cmd": f'"{win_exe}" --profile "C:\\Users\\u\\AppData\\Roaming\\zen\\Profiles\\x.Default (twilight)"',
+                "started": 5000,
+            },
+        ])
+        ps_win = subprocess.CompletedProcess(["powershell.exe"], 0, stdout=sample, stderr="")
+        with patch.object(bc.subprocess, "run", return_value=ps_win):
+            self.assertEqual(bc.browser_identity(win_exe, "Windows", win_profile), "200:5000")
+            self.assertEqual(bc.browser_identity(win_exe, "Windows", None), "300:9000")
+
+    def test_profile_defaults_to_config(self):
+        settings = {
+            "linux": {"profile": "/p/linux"},
+            "mac": {"profile": "/p/mac"},
+            "windows": {"profile": "/mnt/c/p/win"},
+        }
+        with patch.object(bc, "load_settings", return_value=settings), \
+                patch.object(bc, "_linux_identity", return_value="1:2") as linux, \
+                patch.object(bc, "_mac_identity", return_value="3:4") as mac, \
+                patch.object(bc, "_windows_identity", return_value="5:6") as windows:
+            self.assertEqual(bc.browser_identity("/x/zen", "Linux"), "1:2")
+            self.assertEqual(bc.browser_identity("/x/zen", "Darwin"), "3:4")
+            self.assertEqual(bc.browser_identity(r"C:\x\zen.exe", "Windows"), "5:6")
+        self.assertEqual(linux.call_args.args[1], Path("/p/linux"))
+        self.assertEqual(mac.call_args.args[1], Path("/p/mac"))
+        self.assertEqual(windows.call_args.args[1], Path("/mnt/c/p/win"))
 
 
 class ConfigTests(unittest.TestCase):
