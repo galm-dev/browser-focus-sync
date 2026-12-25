@@ -415,7 +415,6 @@ def reselect_tab(tab_id: str) -> bool:
 def restart_twilight_with_control() -> bool:
     print("Starting temporary Twilight control", flush=True)
     profile = twilight_profile()
-    backup = snapshot_session(profile)
     if not quit_twilight():
         print("Twilight did not quit; refusing temporary control", flush=True)
         return False
@@ -437,6 +436,7 @@ def restart_twilight_with_control() -> bool:
                         RESTART_BLOCKED.unlink(missing_ok=True)
                         if selected and not reselect_tab(selected):
                             print("Could not reselect the tab selected before restart", flush=True)
+                        shutil.rmtree(backup, ignore_errors=True)
                         print(f"Temporary Twilight control ready: {len(live_tabs)} tabs", flush=True)
                         return True
                     failure = "Twilight control bridge installation failed"
